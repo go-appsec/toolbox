@@ -39,7 +39,7 @@ func TestNoteContentCell(t *testing.T) {
 func startNotesServer(t *testing.T) string {
 	t.Helper()
 
-	backend, err := service.NewNativeProxyBackend(t.Context(), 0, t.TempDir(), 0, store.MemProvider, proxy.TimeoutConfig{}, false)
+	backend, err := service.NewNativeProxyBackend(t.Context(), "", 0, t.TempDir(), 0, store.MemProvider, proxy.TimeoutConfig{}, false)
 	require.NoError(t, err)
 
 	srv, err := service.NewServerWithStorageDir(service.MCPServerFlags{

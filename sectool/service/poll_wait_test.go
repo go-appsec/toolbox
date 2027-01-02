@@ -210,7 +210,7 @@ func TestWaitForFlowMatch(t *testing.T) {
 func TestWireFlowChangeHooks(t *testing.T) {
 	t.Parallel()
 
-	backend, err := NewNativeProxyBackend(t.Context(), 0, t.TempDir(), 0, store.MemProvider, proxy.TimeoutConfig{}, false)
+	backend, err := NewNativeProxyBackend(t.Context(), "", 0, t.TempDir(), 0, store.MemProvider, proxy.TimeoutConfig{}, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = backend.Close(context.Background()) })
 

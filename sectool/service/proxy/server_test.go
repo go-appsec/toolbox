@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -133,7 +134,7 @@ func TestServe(t *testing.T) {
 	t.Run("connect_request", func(t *testing.T) {
 		t.Parallel()
 
-		proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+		proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 		require.NoError(t, err)
 		go func() { _ = proxy.Serve() }()
 		t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
@@ -159,7 +160,7 @@ func TestServe(t *testing.T) {
 	t.Run("malformed_request_line", func(t *testing.T) {
 		t.Parallel()
 
-		proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+		proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 		require.NoError(t, err)
 		go func() { _ = proxy.Serve() }()
 		t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
@@ -214,7 +215,7 @@ func TestServe(t *testing.T) {
 func TestShutdown(t *testing.T) {
 	t.Parallel()
 
-	proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+	proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 	require.NoError(t, err)
 
 	go func() { _ = proxy.Serve() }()
@@ -243,7 +244,7 @@ func TestShutdown(t *testing.T) {
 func setupProxyClient(t *testing.T) (*ProxyServer, *http.Client) {
 	t.Helper()
 
-	proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+	proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 	require.NoError(t, err)
 	go func() { _ = proxy.Serve() }()
 	t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
@@ -264,7 +265,7 @@ func TestProxyServerComponents(t *testing.T) {
 	t.Run("addr_before_serve", func(t *testing.T) {
 		t.Parallel()
 
-		proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+		proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
 
@@ -277,7 +278,7 @@ func TestProxyServerComponents(t *testing.T) {
 	t.Run("history_accessible", func(t *testing.T) {
 		t.Parallel()
 
-		proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+		proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
 
@@ -289,7 +290,7 @@ func TestProxyServerComponents(t *testing.T) {
 	t.Run("cert_manager_accessible", func(t *testing.T) {
 		t.Parallel()
 
-		proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+		proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
 
@@ -308,7 +309,7 @@ func TestConcurrentConnections(t *testing.T) {
 	}))
 	t.Cleanup(testServer.Close)
 
-	proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+	proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 	require.NoError(t, err)
 	go func() { _ = proxy.Serve() }()
 	t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
@@ -367,7 +368,7 @@ func TestConnectionGoroutineLeak(t *testing.T) {
 	}))
 	t.Cleanup(testServer.Close)
 
-	proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+	proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 	require.NoError(t, err)
 	go func() { _ = proxy.Serve() }()
 	t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
@@ -451,7 +452,7 @@ func TestProxyServerRuleApplier(t *testing.T) {
 	}))
 	t.Cleanup(testServer.Close)
 
-	proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+	proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 	require.NoError(t, err)
 	go func() { _ = proxy.Serve() }()
 	t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
@@ -521,7 +522,7 @@ func (t *trackingRuleApplier) HasBodyRules(isRequest bool) bool {
 func TestServeContextCancellation(t *testing.T) {
 	t.Parallel()
 
-	proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+	proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
@@ -549,7 +550,7 @@ func TestServeContextCancellation(t *testing.T) {
 func TestShutdownForceClose(t *testing.T) {
 	t.Parallel()
 
-	proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+	proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 	require.NoError(t, err)
 
 	go func() { _ = proxy.Serve() }()
@@ -609,7 +610,7 @@ func TestHTTP11KeepAlive(t *testing.T) {
 		}))
 		t.Cleanup(testServer.Close)
 
-		proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+		proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 		require.NoError(t, err)
 		go func() { _ = proxy.Serve() }()
 		t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
@@ -664,7 +665,7 @@ func TestHTTP11KeepAlive(t *testing.T) {
 		}))
 		t.Cleanup(testServer.Close)
 
-		proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+		proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 		require.NoError(t, err)
 		go func() { _ = proxy.Serve() }()
 		t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
@@ -733,7 +734,7 @@ func TestHTTP11KeepAlive(t *testing.T) {
 		}))
 		t.Cleanup(server2.Close)
 
-		proxy, err := NewProxyServer(t.Context(), 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+		proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
 		require.NoError(t, err)
 		go func() { _ = proxy.Serve() }()
 		t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
@@ -775,5 +776,41 @@ func TestHTTP11KeepAlive(t *testing.T) {
 
 		// Both requests should be in history
 		testutil.WaitForCount(t, func() int { return proxy.History().Count() }, 2)
+	})
+}
+
+func TestNewProxyServerBindHost(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty_binds_loopback", func(t *testing.T) {
+		t.Parallel()
+
+		proxy, err := NewProxyServer(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
+
+		host, _, err := net.SplitHostPort(proxy.Addr())
+		require.NoError(t, err)
+		assert.Equal(t, "127.0.0.1", host)
+	})
+
+	t.Run("explicit_host", func(t *testing.T) {
+		t.Parallel()
+
+		proxy, err := NewProxyServer(t.Context(), "0.0.0.0", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = proxy.Shutdown(context.Background()) })
+
+		// Dual-stack sockets may report the IPv6 wildcard for a 0.0.0.0 bind
+		host, _, err := net.SplitHostPort(proxy.Addr())
+		require.NoError(t, err)
+		assert.True(t, slices.Contains([]string{"0.0.0.0", "::"}, host))
+	})
+
+	t.Run("invalid_host_errors", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := NewProxyServer(t.Context(), "not a host", 0, t.TempDir(), 10*1024*1024, store.NewMemStorage(), store.NewMemStorage(), TimeoutConfig{}, false)
+		assert.Error(t, err)
 	})
 }

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -44,6 +46,7 @@ type Server struct {
 	flagConfigPath    string
 	flagMCPPort       int    // CLI override, 0 means use config
 	flagProxyPort     int    // CLI override for built-in proxy, 0 means use config
+	flagProxyBind     string // CLI override for built-in proxy bind address (host or host:port), "" means use config
 	flagRequireBurp   bool   // --burp flag: require Burp MCP
 	flagSidecarSocket string // CLI override for the sidecar IPC socket
 
@@ -51,6 +54,7 @@ type Server struct {
 	mcpPort           int
 	mcpWorkflowMode   string
 	proxyPort         int    // resolved port for built-in proxy
+	proxyBind         string // resolved bind address for built-in proxy, host part only ("" binds loopback)
 	sidecarSocket     string // resolved sidecar IPC socket address
 	usingBuiltinProxy bool   // true if using built-in proxy instead of Burp
 
@@ -142,6 +146,7 @@ func newServer(flags MCPServerFlags, storageDir string, storageProvider store.Pr
 		flagConfigPath:     flags.ConfigPath,
 		flagMCPPort:        flags.MCPPort,
 		flagProxyPort:      flags.ProxyPort,
+		flagProxyBind:      flags.ProxyBind,
 		flagRequireBurp:    flags.RequireBurp,
 		flagSidecarSocket:  flags.SidecarSocket,
 		mcpWorkflowMode:    flags.WorkflowMode,
@@ -448,11 +453,32 @@ func (s *Server) loadOrCreateConfig() error {
 		s.mcpPort = cfg.MCPPort
 	}
 
-	// Resolve proxy port
-	if s.flagProxyPort != 0 {
-		s.proxyPort = s.flagProxyPort
+	// Resolve proxy bind address (flag > config); value is a host or host:port
+	bind := s.flagProxyBind
+	if bind == "" {
+		bind = cfg.Proxy.BindAddress
+	}
+	if host, portStr, err := net.SplitHostPort(bind); err != nil {
+		// Host only; bare IPv6 literals land here too and are bracketed by JoinHostPort later
+		s.proxyBind = bind
+		if s.flagProxyPort != 0 {
+			s.proxyPort = s.flagProxyPort
+		} else {
+			s.proxyPort = cfg.ProxyPort
+		}
 	} else {
-		s.proxyPort = cfg.ProxyPort
+		port, convErr := strconv.Atoi(portStr)
+		if host == "" {
+			return fmt.Errorf("invalid proxy bind address %q: host required", bind)
+		}
+		if convErr != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("invalid proxy bind address %q: port must be 1-65535", bind)
+		}
+		if s.flagProxyPort != 0 {
+			log.Printf("--proxy-port %d ignored: port specified in proxy bind address", s.flagProxyPort)
+		}
+		s.proxyBind = host
+		s.proxyPort = port
 	}
 
 	// Resolve sidecar socket: flag > config (config is already defaulted)
@@ -473,14 +499,14 @@ func (s *Server) sidecarsEnabled() bool {
 
 // setupHttpBackend sets up the HTTP backend based on flags and config.
 // Priority:
-// 1. If --proxy-port is specified, use built-in proxy (skip Burp)
+// 1. If --proxy-port or --proxy-bind is specified, use built-in proxy (skip Burp)
 // 2. If --burp flag is set, require Burp (error if unavailable)
 // 3. If config burp_required is true, require Burp
 // 4. Otherwise, try Burp first, fall back to built-in proxy
 func (s *Server) setupHttpBackend(ctx context.Context) error {
-	// Case 1: --proxy-port specified, use built-in proxy directly
-	if s.flagProxyPort != 0 {
-		log.Printf("--proxy-port specified, using built-in proxy")
+	// Case 1: --proxy-port/--proxy-bind specified, use built-in proxy directly
+	if s.flagProxyPort != 0 || s.flagProxyBind != "" {
+		log.Printf("--proxy-port/--proxy-bind specified, using built-in proxy")
 		return s.startBuiltinProxy(ctx)
 	}
 
@@ -551,7 +577,7 @@ func (s *Server) startBuiltinProxy(ctx context.Context) error {
 		WriteTimeout: time.Duration(s.cfg.Proxy.WriteTimeoutSecs) * time.Second,
 	}
 
-	backend, err := NewNativeProxyBackend(ctx, s.proxyPort, configDir, s.cfg.MaxBodyBytes, s.storageProvider, timeouts, s.cfg.Proxy.FullBuffer)
+	backend, err := NewNativeProxyBackend(ctx, s.proxyBind, s.proxyPort, configDir, s.cfg.MaxBodyBytes, s.storageProvider, timeouts, s.cfg.Proxy.FullBuffer)
 	if err != nil {
 		return fmt.Errorf("start built-in proxy: %w", err)
 	}

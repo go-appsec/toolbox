@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,13 +64,17 @@ type ProxyServer struct {
 // historyStorage is the storage backend for proxy history entries.
 // certCache stores cached per-hostname leaf certificates.
 // fullBuffer forces whole-body buffering for response body rules instead of streaming.
-func NewProxyServer(ctx context.Context, port int, configDir string, maxBodyBytes int, historyStorage store.Storage, certCache store.Storage, timeouts TimeoutConfig, fullBuffer bool) (*ProxyServer, error) {
+// bindHost is the listen interface (e.g., "127.0.0.1"); empty binds loopback.
+func NewProxyServer(ctx context.Context, bindHost string, port int, configDir string, maxBodyBytes int, historyStorage store.Storage, certCache store.Storage, timeouts TimeoutConfig, fullBuffer bool) (*ProxyServer, error) {
 	certManager, err := newCertManager(configDir, certCache)
 	if err != nil {
 		return nil, fmt.Errorf("create cert manager: %w", err)
 	}
 
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	if bindHost == "" {
+		bindHost = "127.0.0.1"
+	}
+	addr := net.JoinHostPort(bindHost, strconv.Itoa(port))
 	serverCtx, cancel := context.WithCancel(ctx)
 	var lc net.ListenConfig
 	listener, err := lc.Listen(serverCtx, "tcp", addr)

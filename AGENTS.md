@@ -70,7 +70,7 @@ MCP Agent  → MCP Server → Backends (Built-in Proxy or Burp MCP, OAST, Crawle
 - `sectool/service/js/secrets.go` - secrets detection
 - `sectool/service/mcp_notes.go` - Notes tool handlers (save, list) and flow listing attachment
 - `sectool/service/mcp_respond.go` - Proxy responder tool handlers (respond_add, respond_delete, respond_list); native backend only
-- `sectool/service/flags.go` - MCP server flag parsing (`--port`, `--proxy-port`, `--burp`, `--workflow`, `--config`, `--notes`, `--sidecar-socket`)
+- `sectool/service/flags.go` - MCP server flag parsing (`--port`, `--proxy-port`, `--proxy-bind`, `--burp`, `--workflow`, `--config`, `--notes`, `--sidecar-socket`)
 - `sectool/service/backend.go` - HttpBackend, ResponderBackend, OastBackend, CrawlerBackend interfaces
 - `sectool/service/backend_http_native.go` - Native built-in proxy implementation of HttpBackend
 - `sectool/service/backend_http_native_respond.go` - Native backend implementation of ResponderBackend
@@ -235,6 +235,7 @@ Global config at `~/.sectool/config.json` (auto-created with defaults):
   "interactsh_server_url": "",
   "interactsh_auth_token": "",
   "proxy": {
+    "bind_address": "",
     "dial_timeout_secs": 20,
     "read_timeout_secs": 240,
     "write_timeout_secs": 60,
@@ -306,7 +307,7 @@ Bundles at `./sectool-requests/<flow_id>/`: `request.http` (headers + body place
 
 ## MCP Tools
 
-**MCP server:** `sectool mcp [--proxy-port PORT] [--burp] [--port PORT] [--workflow MODE]` (default port 9119, auto-detects backend)
+**MCP server:** `sectool mcp [--proxy-port PORT] [--proxy-bind HOST[:PORT]] [--burp] [--port PORT] [--workflow MODE]` (default port 9119, auto-detects backend)
 
 - `workflow` - select mode (explore/test-report) for task-specific instructions
 - `proxy_poll` - query proxy history: summary or list with filters

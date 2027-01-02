@@ -74,6 +74,9 @@ type Config struct {
 }
 
 type ProxyConfig struct {
+	// Host/IP the built-in proxy listener binds; empty binds loopback (127.0.0.1)
+	BindAddress string `json:"bind_address"`
+
 	DialTimeoutSecs  int `json:"dial_timeout_secs"`
 	ReadTimeoutSecs  int `json:"read_timeout_secs"`
 	WriteTimeoutSecs int `json:"write_timeout_secs"`

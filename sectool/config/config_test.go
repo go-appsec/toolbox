@@ -229,6 +229,26 @@ func TestLoadExcludeExtensionsDefault(t *testing.T) {
 	})
 }
 
+func TestLoadProxyBindAddress(t *testing.T) {
+	t.Parallel()
+
+	t.Run("custom_value_preserved", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.json")
+
+		cfgJSON := `{"proxy": {"bind_address": "0.0.0.0"}}`
+		require.NoError(t, os.WriteFile(path, []byte(cfgJSON), 0644))
+
+		cfg, err := loadConfig(path)
+		require.NoError(t, err)
+		assert.Equal(t, "0.0.0.0", cfg.Proxy.BindAddress)
+	})
+
+	t.Run("default_empty", func(t *testing.T) {
+		cfg := DefaultConfig()
+		assert.Empty(t, cfg.Proxy.BindAddress)
+	})
+}
+
 func TestIsDomainAllowed(t *testing.T) {
 	t.Parallel()
 

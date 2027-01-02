@@ -34,7 +34,7 @@ type heldHarness struct {
 func startHeldHarness(t *testing.T, readTimeout time.Duration) *heldHarness {
 	t.Helper()
 
-	backend, err := NewNativeProxyBackend(t.Context(), 0, t.TempDir(), 10*1024*1024, store.MemProvider,
+	backend, err := NewNativeProxyBackend(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.MemProvider,
 		proxy.TimeoutConfig{ReadTimeout: readTimeout}, false)
 	require.NoError(t, err)
 	srv, err := NewServerWithStorageDir(MCPServerFlags{

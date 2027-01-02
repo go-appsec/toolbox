@@ -146,7 +146,7 @@ func TestSidecarCoreToolNameRejected(t *testing.T) {
 
 	t.Run("before_core_tools_ready", func(t *testing.T) {
 		socket := filepath.Join(t.TempDir(), "sidecar.sock")
-		backend, err := NewNativeProxyBackend(t.Context(), 0, t.TempDir(), 10*1024*1024, store.MemProvider, proxy.TimeoutConfig{}, false)
+		backend, err := NewNativeProxyBackend(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.MemProvider, proxy.TimeoutConfig{}, false)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = backend.Close(context.Background()) })
 
@@ -172,7 +172,7 @@ func TestSidecarCoreToolNameRejected(t *testing.T) {
 
 	t.Run("after_core_tools_ready", func(t *testing.T) {
 		socket := filepath.Join(t.TempDir(), "sidecar.sock")
-		backend, err := NewNativeProxyBackend(t.Context(), 0, t.TempDir(), 10*1024*1024, store.MemProvider, proxy.TimeoutConfig{}, false)
+		backend, err := NewNativeProxyBackend(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.MemProvider, proxy.TimeoutConfig{}, false)
 		require.NoError(t, err)
 
 		srv, err := NewServerWithStorageDir(MCPServerFlags{

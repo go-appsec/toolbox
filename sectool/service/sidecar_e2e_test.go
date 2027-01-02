@@ -47,7 +47,7 @@ func startSidecarProxy(t *testing.T, cfg scsidecar.Config, configPath ...string)
 		cfgPath = configPath[0]
 	}
 
-	backend, err := NewNativeProxyBackend(t.Context(), 0, t.TempDir(), 10*1024*1024, store.MemProvider, proxy.TimeoutConfig{}, false)
+	backend, err := NewNativeProxyBackend(t.Context(), "", 0, t.TempDir(), 10*1024*1024, store.MemProvider, proxy.TimeoutConfig{}, false)
 	require.NoError(t, err)
 
 	srv, err := NewServerWithStorageDir(MCPServerFlags{

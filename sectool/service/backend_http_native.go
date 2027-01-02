@@ -82,7 +82,8 @@ var _ SidecarRegistry = (*sidecar.Manager)(nil)
 // NewNativeProxyBackend creates a new native proxy backend.
 // Does NOT start serving - call Serve() separately (typically in a goroutine).
 // Call EnableSidecars before Serve to host the out-of-process sidecar listener.
-func NewNativeProxyBackend(ctx context.Context, port int, configDir string, maxBodyBytes int, storage store.Provider, timeouts proxy.TimeoutConfig, fullBuffer bool) (*NativeProxyBackend, error) {
+// bindHost is the proxy listen interface (e.g., "127.0.0.1"); empty binds loopback.
+func NewNativeProxyBackend(ctx context.Context, bindHost string, port int, configDir string, maxBodyBytes int, storage store.Provider, timeouts proxy.TimeoutConfig, fullBuffer bool) (*NativeProxyBackend, error) {
 	historyStorage, err := storage("hist")
 	if err != nil {
 		return nil, fmt.Errorf("history storage: %w", err)
@@ -106,7 +107,7 @@ func NewNativeProxyBackend(ctx context.Context, port int, configDir string, maxB
 		return nil, fmt.Errorf("cert cache: %w", err)
 	}
 
-	server, err := proxy.NewProxyServer(ctx, port, configDir, maxBodyBytes, historyStorage, certCache, timeouts, fullBuffer)
+	server, err := proxy.NewProxyServer(ctx, bindHost, port, configDir, maxBodyBytes, historyStorage, certCache, timeouts, fullBuffer)
 	if err != nil {
 		_ = historyStorage.Close()
 		_ = ruleStorage.Close()

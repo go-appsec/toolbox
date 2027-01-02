@@ -84,7 +84,7 @@ func TestBackendsAllocateAndCloseSharedStore(t *testing.T) {
 	crawler, err := NewCollyBackend(ctx, crawlCfg, store.NewReplayHistoryStore(store.NewMemStorage()), nil, p.provider)
 	require.NoError(t, err)
 
-	native, err := NewNativeProxyBackend(ctx, 0, t.TempDir(), crawlCfg.MaxBodyBytes, p.provider, proxy.TimeoutConfig{}, false)
+	native, err := NewNativeProxyBackend(ctx, "", 0, t.TempDir(), crawlCfg.MaxBodyBytes, p.provider, proxy.TimeoutConfig{}, false)
 	require.NoError(t, err)
 
 	// All three paths requested their named store from the shared provider.
