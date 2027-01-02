@@ -69,6 +69,7 @@ Works with flow_id from any source: proxy_poll, replay_send, request_send, or cr
 		mcp.WithString("flow_id", mcp.Required(), mcp.Description("Flow identifier")),
 		mcp.WithString("scope", mcp.Description("Sections to return (comma-separated): request_headers, request_body, response_headers, response_body, all (default)")),
 		mcp.WithString("pattern", mcp.Description("Regex (RE2) search within scoped sections; returns match context instead of full content, omitting sections without matches")),
+		mcp.WithNumber("resp_offset", mcp.Description("Return the response body from this byte offset, capped at 20KB with resp_body_next for resumption; streaming tail reads fetch only new data instead of re-reading the head. Text is returned as is, binary as base64 with resp_body_b64=true. A compressed body still streaming returns its decoded prefix with resp_body_partial=true")),
 	)
 }
 
@@ -376,6 +377,7 @@ func (m *mcpServer) handleProxyPoll(ctx context.Context, req mcp.CallToolRequest
 				Status:            entry.status,
 				ResponseLength:    entry.respLen,
 				Source:            entry.source,
+				InProgress:        entry.inProgress,
 				Adapter:           entry.adapter,
 				ProtocolTag:       entry.protocolTag,
 				Annotations:       entry.annotations,
@@ -430,10 +432,14 @@ func (m *mcpServer) handleFlowGet(ctx context.Context, req mcp.CallToolRequest) 
 	fullBody := req.GetBool("full_body", false)
 	scopeStr := req.GetString("scope", "")
 	patternStr := req.GetString("pattern", "")
+	respOffset := req.GetInt("resp_offset", -1)
 
 	// pattern takes precedence over full_body
 	if patternStr != "" {
 		fullBody = false
+	}
+	if respOffset >= 0 && patternStr != "" {
+		return errorResult("resp_offset cannot be combined with pattern"), nil
 	}
 
 	scopeSet, err := parseScopeSet(scopeStr)
@@ -495,7 +501,11 @@ func (m *mcpServer) handleFlowGet(ctx context.Context, req mcp.CallToolRequest) 
 	// Streaming flow still in progress: body grows across polls
 	if resolved.InProgress {
 		result["in_progress"] = true
-		result["hint"] = "response still streaming; poll flow_get again for more data"
+		if respCode > 0 {
+			result["hint"] = "response still streaming; pass scope=response_body, resp_offset=<resp_body_next> to flow_get for only the new bytes, until in_progress clears, then check annotations.stream_reason"
+		} else {
+			result["hint"] = "response not received yet; poll flow_get again"
+		}
 	}
 
 	// Source-specific metadata
@@ -543,7 +553,7 @@ func (m *mcpServer) handleFlowGet(ctx context.Context, req mcp.CallToolRequest) 
 			}
 		}
 		if needsRespBody {
-			decoded, _ := decompressForDisplay(respBody, string(respHeaders))
+			decoded, _, _ := decodeForRead(respBody, string(respHeaders), resolved.InProgress, proxy.MaxDecompressBytes)
 			if match := extractMatchContext(patternRe, decoded, maxMatchesPerSection); match != "" {
 				result["response_body"] = match
 			}
@@ -568,11 +578,41 @@ func (m *mcpServer) handleFlowGet(ctx context.Context, req mcp.CallToolRequest) 
 			result["response_headers_parsed"] = parseHeadersToMap(string(respHeaders))
 		}
 		if needsRespBody {
-			if fullBody {
-				decoded, _ := decompressForDisplay(respBody, string(respHeaders))
+			decoded, undecodable, partial := decodeForRead(respBody, string(respHeaders), resolved.InProgress, proxy.MaxDecompressBytes)
+			if undecodable && resolved.InProgress {
+				noteStr = "body is " + extractHeader(string(respHeaders), "Content-Encoding") + "-compressed and undecodable so far; send with Accept-Encoding: identity to read it while streaming"
+			} else if partial && len(decoded) >= proxy.MaxDecompressBytes {
+				noteStr = "decoded prefix is capped; send with Accept-Encoding: identity to read it while streaming"
+			}
+			switch {
+			case respOffset >= 0 && undecodable:
+				// offset reads are text, base64, or absent: nothing decodes yet, so retry at the same offset
+				result["resp_body_next"] = respOffset
+			case respOffset >= 0:
+				// windowed tail read: text when UTF-8 else base64, capped so a poll
+				// returns only new data instead of the whole body
+				body, next, encoded := windowDecoded(decoded, respOffset, fullBodyMaxSize, string(respHeaders))
+				if body != "" {
+					result["response_body"] = body
+				}
+				result["resp_body_next"] = next
+				if encoded {
+					result["resp_body_b64"] = true
+				}
+			case fullBody:
 				result["response_body"] = base64.StdEncoding.EncodeToString(decoded)
-			} else {
-				result["response_body"] = previewBody(respBody, fullBodyMaxSize, string(respHeaders))
+			case undecodable:
+				result["response_body"] = compressedUndecodable(extractHeader(string(respHeaders), "Content-Encoding"), len(decoded))
+			default:
+				preview, consumed := previewDecoded(decoded, fullBodyMaxSize, string(respHeaders))
+				result["response_body"] = preview
+				// resume offset for the preview, so the first poll can start tailing
+				if resolved.InProgress {
+					result["resp_body_next"] = consumed
+				}
+			}
+			if partial {
+				result["resp_body_partial"] = true
 			}
 		}
 	}
@@ -713,6 +753,7 @@ type flowEntry struct {
 	request           string
 	response          string
 	source            string         // "proxy" or "replay"
+	inProgress        bool           // streaming/held flow whose response has not completed
 	adapter           string         // emitting adapter name
 	protocolTag       string         // protocol tag (e.g. "http/1.1", "http/2")
 	annotations       map[string]any // sidecar-authored flow metadata
@@ -754,6 +795,7 @@ func drainProxyHistory(ctx context.Context, backend HttpBackend, full bool) ([]f
 					request:           entry.Request,
 					response:          entry.Response,
 					source:            SourceProxy,
+					inProgress:        entry.InProgress,
 					adapter:           entry.Adapter,
 					protocolTag:       entry.Protocol,
 					annotations:       entry.Annotations,
@@ -782,6 +824,7 @@ func drainProxyHistory(ctx context.Context, backend HttpBackend, full bool) ([]f
 					status:            m.Status,
 					respLen:           m.RespLen,
 					source:            SourceProxy,
+					inProgress:        m.InProgress,
 					adapter:           m.Adapter,
 					protocolTag:       m.Protocol,
 					annotations:       m.Annotations,
@@ -827,6 +870,7 @@ func collectReplayHistory(replayStore *store.ReplayHistoryStore, full bool) []fl
 				request:     string(re.RawRequest),
 				response:    string(re.RespHeaders) + string(re.RespBody),
 				source:      SourceReplay,
+				inProgress:  re.CompletedAt.IsZero(),
 				adapter:     re.Adapter,
 				protocolTag: re.Protocol,
 				annotations: re.Annotations,
@@ -849,6 +893,7 @@ func collectReplayHistory(replayStore *store.ReplayHistoryStore, full bool) []fl
 			status:      rm.RespStatus,
 			respLen:     rm.RespLen,
 			source:      SourceReplay,
+			inProgress:  rm.CompletedAt.IsZero(),
 			adapter:     rm.Adapter,
 			protocolTag: rm.Protocol,
 			annotations: rm.Annotations,

@@ -392,7 +392,7 @@ func (p *wsProxy) storeFrame(frame *wsFrame, direction string) {
 		ParentFlowID: p.parentFlowID,
 		StartedAt:    now,
 		CompletedAt:  now,
-		Annotations:  truncationAnnotations("", truncated),
+		Annotations:  TruncationAnnotations("", truncated),
 	}
 	if direction == "ws:to-client" {
 		child.Direction = types.DirectionS2C

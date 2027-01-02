@@ -97,6 +97,15 @@ type SidecarRegistry interface {
 	SetToolsChangedHook(fn func())
 }
 
+// HeldSender is implemented by HTTP backends that can hold a response open.
+type HeldSender interface {
+	// SendRequestHeld sends an HTTP request and streams its response through hooks:
+	// OnHead at the response head, OnUnit per body unit. It returns once the body
+	// completes or the read fails, and cancelling ctx closes the connection.
+	// Redirects are never followed.
+	SendRequestHeld(ctx context.Context, req SendRequestInput, hooks SendHooks) error
+}
+
 // ResponderBackend defines the interface for managing proxy responders.
 // Only available when using the native proxy backend.
 type ResponderBackend interface {
@@ -127,6 +136,8 @@ type ProxyEntryMeta struct {
 	Scheme       string // "http" or "https" (empty = infer from host)
 	Port         int    // original port (0 = infer from scheme)
 	ContentType  string
+	// InProgress marks a streaming flow stored at response-head time.
+	InProgress bool
 	// Annotations carries sidecar-authored flow metadata.
 	Annotations       map[string]any
 	InvokedBy         string
@@ -178,6 +189,14 @@ type SendRequestResult struct {
 	Body            []byte
 	Duration        time.Duration
 	ModifiedRequest []byte // post-rule request bytes; nil if no rules applied
+}
+
+// SendHooks receives a held send's response. OnHead fires once with the response
+// head (Body empty, Duration measured to the head). OnUnit fires per body unit,
+// valid only during the call, and a non-nil error aborts the stream. Both required.
+type SendHooks struct {
+	OnHead func(head *SendRequestResult)
+	OnUnit func(unit []byte) error
 }
 
 // MaxOastEventsPerSession is the maximum number of events stored per session.

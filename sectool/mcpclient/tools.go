@@ -82,6 +82,9 @@ func (c *Client) FlowGet(ctx context.Context, flowID string, opts FlowGetOpts) (
 	if opts.FullBody {
 		args["full_body"] = true
 	}
+	if opts.RespOffset != nil && *opts.RespOffset >= 0 {
+		args["resp_offset"] = *opts.RespOffset
+	}
 	if opts.Scope != "" {
 		args["scope"] = opts.Scope
 	}
@@ -230,6 +233,9 @@ func (c *Client) ReplaySend(ctx context.Context, opts ReplaySendOpts) (*protocol
 	if opts.StreamStrategy != "" {
 		args["stream_strategy"] = opts.StreamStrategy
 	}
+	if opts.Hold {
+		args["hold"] = opts.Hold
+	}
 
 	var resp protocol.ReplaySendResponse
 	if err := c.CallToolJSON(ctx, "replay_send", args, &resp); err != nil {
@@ -258,12 +264,21 @@ func (c *Client) RequestSend(ctx context.Context, opts RequestSendOpts) (*protoc
 	if opts.Force {
 		args["force"] = opts.Force
 	}
+	if opts.Hold {
+		args["hold"] = opts.Hold
+	}
 
 	var resp protocol.ReplaySendResponse
 	if err := c.CallToolJSON(ctx, "request_send", args, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// StreamClose calls stream_close to close a held stream by flow_id.
+func (c *Client) StreamClose(ctx context.Context, flowID string) error {
+	var resp protocol.StreamCloseResponse
+	return c.CallToolJSON(ctx, "stream_close", map[string]interface{}{keyFlowID: flowID}, &resp)
 }
 
 // OastCreate calls oast_create and returns the session.

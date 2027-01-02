@@ -3,10 +3,12 @@ package service
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/base64"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -942,7 +944,7 @@ func TestPreviewBody(t *testing.T) {
 		{"gzip_decompressed", gzipBody, 100, "Content-Encoding: gzip\r\n", "compressed hello world"},
 		{"chunked_dechunked", chunkedText, 100, "Transfer-Encoding: chunked\r\n", "hello world"},
 		{"chunked_gzip", chunkedGzip, 100, "Content-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n", "compressed hello world"},
-		{"undecodable_gzip", []byte("not gzip at all"), 100, "Content-Encoding: gzip\r\n", "<COMPRESSED-UNDECODABLE: gzip body, 15 bytes (likely truncated at max_body_bytes)>"},
+		{"undecodable_gzip", []byte("not gzip at all"), 100, "Content-Encoding: gzip\r\n", "<COMPRESSED-UNDECODABLE: gzip body, 15 bytes (truncated at max_body_bytes, over the decode cap, or corrupt)>"},
 	}
 
 	for _, tt := range tests {
@@ -950,6 +952,106 @@ func TestPreviewBody(t *testing.T) {
 			assert.Equal(t, tt.want, previewBody(tt.body, tt.maxLen, tt.headers))
 		})
 	}
+}
+
+func TestPreviewDecoded(t *testing.T) {
+	t.Parallel()
+
+	long := bytes.Repeat([]byte("a"), fullBodyMaxSize+10)
+	cjk := bytes.Repeat([]byte("\u4e16"), fullBodyMaxSize+10)
+
+	t.Run("short", func(t *testing.T) {
+		preview, consumed := previewDecoded([]byte("hello"), 100, "")
+		assert.Equal(t, "hello", preview)
+		assert.Equal(t, 5, consumed)
+	})
+
+	t.Run("truncated_excludes_ellipsis", func(t *testing.T) {
+		preview, consumed := previewDecoded(long, fullBodyMaxSize, "")
+		assert.Equal(t, fullBodyMaxSize-3, consumed)
+		assert.Equal(t, string(long[:consumed]), strings.TrimSuffix(preview, "..."))
+	})
+
+	t.Run("truncated_multibyte", func(t *testing.T) {
+		preview, consumed := previewDecoded(cjk, fullBodyMaxSize, "")
+		assert.Equal(t, (fullBodyMaxSize-3)*len("\u4e16"), consumed)
+		assert.Equal(t, string(cjk[:consumed]), strings.TrimSuffix(preview, "..."))
+	})
+
+	t.Run("binary_placeholder", func(t *testing.T) {
+		preview, consumed := previewDecoded([]byte{0xff, 0xfe}, 100, "")
+		assert.Equal(t, "<BINARY:2 Bytes>", preview)
+		assert.Zero(t, consumed)
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		preview, consumed := previewDecoded(nil, 100, "")
+		assert.Empty(t, preview)
+		assert.Zero(t, consumed)
+	})
+}
+
+func TestWindowDecoded(t *testing.T) {
+	t.Parallel()
+
+	textHeaders := "Content-Type: text/event-stream\r\n"
+	binHeaders := "Content-Type: application/octet-stream\r\n"
+	body := []byte("data: one\n\ndata: \u4e16\n\n")
+
+	t.Run("text_window", func(t *testing.T) {
+		got, next, encoded := windowDecoded(body, 0, len(body), textHeaders)
+		assert.Equal(t, string(body), got)
+		assert.Equal(t, len(body), next)
+		assert.False(t, encoded)
+	})
+
+	t.Run("trims_partial_rune", func(t *testing.T) {
+		// cut inside the three-byte rune so text stays valid and next resumes on the boundary
+		cut := bytes.Index(body, []byte("\u4e16")) + 1
+		got, next, encoded := windowDecoded(body, 0, cut, textHeaders)
+		assert.False(t, encoded)
+		assert.Equal(t, cut-1, next)
+		assert.Equal(t, string(body[:cut-1]), got)
+		assert.True(t, utf8.ValidString(got))
+	})
+
+	t.Run("tiny_invalid_tail", func(t *testing.T) {
+		// a window of 1-3 invalid bytes cannot trim to text; base64 it so next advances
+		for _, raw := range [][]byte{{0xf0}, {0xff, 0xfe, 0xfd}} {
+			got, next, encoded := windowDecoded(raw, 0, 10, textHeaders)
+			assert.True(t, encoded)
+			assert.Equal(t, len(raw), next)
+			decoded, err := base64.StdEncoding.DecodeString(got)
+			require.NoError(t, err)
+			assert.Equal(t, raw, decoded)
+		}
+	})
+
+	t.Run("binary_content_type", func(t *testing.T) {
+		got, next, encoded := windowDecoded(body, 0, len(body), binHeaders)
+		assert.True(t, encoded)
+		assert.Equal(t, len(body), next)
+		decoded, err := base64.StdEncoding.DecodeString(got)
+		require.NoError(t, err)
+		assert.Equal(t, body, decoded)
+	})
+
+	t.Run("binary_bytes", func(t *testing.T) {
+		raw := []byte{0x00, 0x01, 0x02, 0xff}
+		got, next, encoded := windowDecoded(raw, 0, len(raw), textHeaders)
+		assert.True(t, encoded)
+		assert.Equal(t, len(raw), next)
+		decoded, err := base64.StdEncoding.DecodeString(got)
+		require.NoError(t, err)
+		assert.Equal(t, raw, decoded)
+	})
+
+	t.Run("empty_window", func(t *testing.T) {
+		got, next, encoded := windowDecoded(body, len(body), 10, textHeaders)
+		assert.Empty(t, got)
+		assert.Equal(t, len(body), next)
+		assert.False(t, encoded)
+	})
 }
 
 // chunkedFrame wraps data in a single HTTP/1.1 chunk with a terminating 0-chunk.
@@ -2130,6 +2232,68 @@ func TestDecompressForDisplay(t *testing.T) {
 			assert.Equal(t, tt.wantUndecodable, undecodable)
 		})
 	}
+}
+
+func TestDecodeForRead(t *testing.T) {
+	t.Parallel()
+
+	payload := make([]byte, 0, 256<<10)
+	for i := range 4000 {
+		payload = append(payload, fmt.Sprintf("line %d: the quick brown fox jumps over the lazy dog %d\n", i, i*7919)...)
+	}
+	gz := compressGzip(t, payload)
+	gzipHeaders := "Content-Encoding: gzip\r\n"
+
+	t.Run("plain", func(t *testing.T) {
+		decoded, undecodable, partial := decodeForRead([]byte("hello"), "", true, 0)
+		assert.Equal(t, "hello", string(decoded))
+		assert.False(t, undecodable)
+		assert.False(t, partial)
+	})
+
+	t.Run("complete_gzip", func(t *testing.T) {
+		// a complete body on a flow not yet marked complete still reads as partial
+		decoded, undecodable, partial := decodeForRead(gz, gzipHeaders, true, 0)
+		assert.Equal(t, payload, decoded)
+		assert.False(t, undecodable)
+		assert.True(t, partial)
+	})
+
+	t.Run("identity_encoding", func(t *testing.T) {
+		decoded, undecodable, partial := decodeForRead([]byte("data: one\n\n"), "Content-Encoding: identity\r\n", true, 0)
+		assert.Equal(t, "data: one\n\n", string(decoded))
+		assert.False(t, undecodable)
+		assert.True(t, partial)
+	})
+
+	t.Run("truncated_complete_flow", func(t *testing.T) {
+		// a finished flow with a truncated body is corrupt, not partial
+		_, undecodable, partial := decodeForRead(gz[:len(gz)/2], gzipHeaders, false, 0)
+		assert.True(t, undecodable)
+		assert.False(t, partial)
+	})
+
+	t.Run("truncated_in_progress", func(t *testing.T) {
+		decoded, undecodable, partial := decodeForRead(gz[:len(gz)/2], gzipHeaders, true, 0)
+		assert.False(t, undecodable)
+		assert.True(t, partial)
+		assert.True(t, bytes.HasPrefix(payload, decoded))
+		assert.Less(t, len(decoded), len(payload))
+	})
+
+	t.Run("in_progress_capped", func(t *testing.T) {
+		// the cap bounds the partial prefix; a complete body is not subject to it
+		decoded, _, partial := decodeForRead(gz[:len(gz)/2], gzipHeaders, true, 1000)
+		assert.True(t, partial)
+		assert.Len(t, decoded, 1000)
+		assert.Equal(t, payload[:1000], decoded)
+	})
+
+	t.Run("incomplete_header", func(t *testing.T) {
+		_, undecodable, partial := decodeForRead(gz[:5], gzipHeaders, true, 0)
+		assert.True(t, undecodable)
+		assert.False(t, partial)
+	})
 }
 
 // compressGzip is a test helper that compresses data with gzip

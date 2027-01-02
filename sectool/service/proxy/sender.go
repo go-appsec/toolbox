@@ -24,6 +24,8 @@ import (
 
 const maxRedirects = 10
 
+var errH2RequiresTLS = errors.New("HTTP/2 requires HTTPS; cannot send h2 request to non-TLS target")
+
 // Sender sends HTTP requests with wire-level fidelity.
 type Sender struct {
 	// RequestRuleApplier applies find/replace rules to each request before sending.
@@ -56,6 +58,28 @@ type SendResult struct {
 	ModifiedRequest []byte
 }
 
+// StreamHooks observes a streamed send. OnHead, when set, fires once with the
+// response head before its body is read. OnUnit, when set, fires per body unit
+// (both slices valid only during the call) and a non-nil error aborts the read.
+type StreamHooks struct {
+	OnHead func(resp *types.RawHTTP1Response)
+	OnUnit func(decoded, wire []byte) error
+}
+
+// perWriteDeadlineConn is a net.Conn whose every write gets a fresh write timeout,
+// for control frames spread across a long-lived stream.
+type perWriteDeadlineConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *perWriteDeadlineConn) Write(b []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.SetWriteDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Write(b)
+}
+
 // prepareRequest parses raw request bytes and optionally validates.
 func (s *Sender) prepareRequest(rawRequest []byte, protocol string, force bool) (*types.RawHTTP1Request, error) {
 	// H2 frames the body with DATA, and force keeps whatever bytes the caller supplied
@@ -72,6 +96,17 @@ func (s *Sender) prepareRequest(rawRequest []byte, protocol string, force bool) 
 	}
 
 	return req, nil
+}
+
+// validateRawRequest parses raw request bytes for validation only, never re-serializing.
+func validateRawRequest(rawRequest []byte) error {
+	req, err := ParseRequest(bytes.NewReader(rawRequest), false)
+	if err != nil {
+		return fmt.Errorf("parse request: %w", err)
+	} else if err := validateRequest(req); err != nil {
+		return fmt.Errorf("validation failed: %w (use 'force' for protocol testing)", err)
+	}
+	return nil
 }
 
 // Send sends a request and returns the response.
@@ -91,14 +126,16 @@ func (s *Sender) Send(ctx context.Context, opts SendOptions) (*SendResult, error
 	if opts.Protocol == "" || opts.Protocol == types.ProtocolHTTP11 {
 		// Validate when force=false (parse-only, does not re-serialize)
 		if !opts.Force {
-			req, err := ParseRequest(bytes.NewReader(opts.RawRequest), false)
-			if err != nil {
-				return nil, fmt.Errorf("parse request: %w", err)
-			} else if err := validateRequest(req); err != nil {
-				return nil, fmt.Errorf("validation failed: %w (use 'force' for protocol testing)", err)
+			if err := validateRawRequest(opts.RawRequest); err != nil {
+				return nil, err
 			}
 		}
-		resp, err := s.sendRawRequest(ctx, opts)
+		conn, err := s.dialTarget(ctx, opts.Target, opts.Protocol)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = conn.Close() }()
+		resp, err := s.sendRawRequest(conn, opts.RawRequest, StreamHooks{})
 		if err != nil {
 			return nil, err
 		}
@@ -123,6 +160,65 @@ func (s *Sender) Send(ctx context.Context, opts SendOptions) (*SendResult, error
 		Response: resp,
 		Duration: time.Since(start),
 	}, nil
+}
+
+// SendStream sends the request and delivers the response through hooks instead of
+// buffering it: OnHead at the response head, OnUnit per body unit. It returns when
+// the body completes or the read fails, and cancelling ctx closes the connection to
+// end the stream. Redirects are never followed, a 3xx streams like any other
+// response. The read timeout bounds both the wait for the head and the idle gap
+// between body units.
+func (s *Sender) SendStream(ctx context.Context, opts SendOptions, hooks StreamHooks) error {
+	switch opts.Protocol {
+	case "", types.ProtocolHTTP11, types.ProtocolH2:
+		// Valid values
+	default:
+		return fmt.Errorf("invalid protocol %q: must be %q, %q, or empty", opts.Protocol, types.ProtocolHTTP11, types.ProtocolH2)
+	}
+	if opts.Protocol == types.ProtocolH2 && !opts.Target.UsesHTTPS {
+		return errH2RequiresTLS
+	}
+
+	conn, err := s.dialTarget(ctx, opts.Target, opts.Protocol)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if hooks.OnUnit != nil && s.Timeouts.ReadTimeout > 0 {
+		onUnit := hooks.OnUnit
+		hooks.OnUnit = func(decoded, wire []byte) error {
+			if err := onUnit(decoded, wire); err != nil {
+				return err
+			}
+			// each unit restarts the idle timeout for the next read
+			_ = conn.SetReadDeadline(time.Now().Add(s.Timeouts.ReadTimeout))
+			return nil
+		}
+	}
+
+	if opts.Protocol == types.ProtocolH2 {
+		req, err := s.prepareRequest(opts.RawRequest, opts.Protocol, opts.Force)
+		if err != nil {
+			return err
+		} else if err := requireH2(conn); err != nil {
+			return err
+		}
+		s.setDeadlines(conn)
+		// per-write deadlines: control frames span the whole stream
+		writes := &perWriteDeadlineConn{Conn: conn, timeout: s.Timeouts.WriteTimeout}
+		_, err = s.sendH2Request(ctx, writes, req, opts.Target, hooks)
+		return err
+	}
+
+	if !opts.Force {
+		if err := validateRawRequest(opts.RawRequest); err != nil {
+			return err
+		}
+	}
+	_, err = s.sendRawRequest(conn, opts.RawRequest, hooks)
+	return err
 }
 
 // SendWithRedirects sends a request and follows redirects.
@@ -224,69 +320,23 @@ func (s *Sender) sendRequestWithProtocol(ctx context.Context, req *types.RawHTTP
 
 	// HTTP/2 requires HTTPS
 	if protocol == types.ProtocolH2 && !target.UsesHTTPS {
-		return nil, errors.New("HTTP/2 requires HTTPS; cannot send h2 request to non-TLS target")
+		return nil, errH2RequiresTLS
 	}
 
-	targetAddr := target.Addr()
-	var conn net.Conn
-	var err error
-
-	if target.UsesHTTPS {
-		// Build ALPN list based on protocol preference
-		var nextProtos []string
-		minVersion := uint16(tls.VersionTLS10)
-		if protocol == types.ProtocolH2 {
-			// Prefer H2, fallback to H1
-			nextProtos = []string{alpnH2, alpnHTTP1}
-			// HTTP/2 requires TLS 1.2+ in practice (ALPN extension, cipher requirements)
-			minVersion = tls.VersionTLS12
-		} else {
-			// HTTP/1.1 only
-			nextProtos = []string{alpnHTTP1}
-		}
-
-		tlsDialer := &tls.Dialer{
-			NetDialer: &net.Dialer{Timeout: s.Timeouts.DialTimeout},
-			Config: &tls.Config{
-				ServerName:         target.Hostname,
-				InsecureSkipVerify: true, // Required for security testing
-				MinVersion:         minVersion,
-				NextProtos:         nextProtos,
-			},
-		}
-		conn, err = tlsDialer.DialContext(ctx, "tcp", targetAddr)
-		if err != nil {
-			return nil, fmt.Errorf("connect to %s: %w", targetAddr, err)
-		}
-
-		// Check negotiated protocol
-		tlsConn := conn.(*tls.Conn)
-		negotiated := tlsConn.ConnectionState().NegotiatedProtocol
-
-		if protocol == types.ProtocolH2 {
-			if negotiated == "h2" {
-				// Send as HTTP/2 - set combined deadline since H2 multiplexes reads/writes
-				defer func() { _ = conn.Close() }()
-				if s.Timeouts.ReadTimeout > 0 {
-					_ = conn.SetReadDeadline(time.Now().Add(s.Timeouts.ReadTimeout))
-				}
-				if s.Timeouts.WriteTimeout > 0 {
-					_ = conn.SetWriteDeadline(time.Now().Add(s.Timeouts.WriteTimeout))
-				}
-				return s.sendH2Request(ctx, conn, req, target)
-			}
-			// Server doesn't support H2, return error
-			_ = conn.Close()
-			return nil, fmt.Errorf("server does not support HTTP/2 (negotiated %q); original request was HTTP/2, replay as HTTP/1.1 manually if desired", negotiated)
-		}
-	} else {
-		dialer := &net.Dialer{Timeout: s.Timeouts.DialTimeout}
-		conn, err = dialer.DialContext(ctx, "tcp", targetAddr)
-	}
+	conn, err := s.dialTarget(ctx, target, protocol)
 	if err != nil {
-		return nil, fmt.Errorf("connect to %s: %w", targetAddr, err)
+		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
+
+	if protocol == types.ProtocolH2 {
+		if err := requireH2(conn); err != nil {
+			return nil, err
+		}
+		// combined deadline since H2 multiplexes reads/writes
+		s.setDeadlines(conn)
+		return s.sendH2Request(ctx, conn, req, target, StreamHooks{})
+	}
 
 	// Send request as HTTP/1.1
 	if s.Timeouts.WriteTimeout > 0 {
@@ -308,51 +358,106 @@ func (s *Sender) sendRequestWithProtocol(ctx context.Context, req *types.RawHTTP
 	return resp, nil
 }
 
-// sendRawRequest sends raw request bytes without parsing/serializing.
-// Used for wire fidelity on the HTTP/1.1 path.
-func (s *Sender) sendRawRequest(ctx context.Context, opts SendOptions) (*types.RawHTTP1Response, error) {
-	method := ExtractMethod(opts.RawRequest)
-
-	targetAddr := opts.Target.Addr()
-	var conn net.Conn
-	var err error
-
-	if opts.Target.UsesHTTPS {
-		tlsDialer := &tls.Dialer{
-			NetDialer: &net.Dialer{Timeout: s.Timeouts.DialTimeout},
-			Config: &tls.Config{
-				ServerName:         opts.Target.Hostname,
-				InsecureSkipVerify: true,
-				MinVersion:         tls.VersionTLS10,
-				NextProtos:         []string{"http/1.1"},
-			},
+// dialTarget connects to target, negotiating HTTP/2 over ALPN only for an H2 send.
+func (s *Sender) dialTarget(ctx context.Context, target types.Target, protocol string) (net.Conn, error) {
+	targetAddr := target.Addr()
+	if !target.UsesHTTPS {
+		conn, err := (&net.Dialer{Timeout: s.Timeouts.DialTimeout}).DialContext(ctx, "tcp", targetAddr)
+		if err != nil {
+			return nil, fmt.Errorf("connect to %s: %w", targetAddr, err)
 		}
-		conn, err = tlsDialer.DialContext(ctx, "tcp", targetAddr)
-	} else {
-		dialer := &net.Dialer{Timeout: s.Timeouts.DialTimeout}
-		conn, err = dialer.DialContext(ctx, "tcp", targetAddr)
+		return conn, nil
 	}
+
+	nextProtos := []string{alpnHTTP1}
+	minVersion := uint16(tls.VersionTLS10)
+	if protocol == types.ProtocolH2 {
+		// Prefer H2, fallback to H1
+		nextProtos = []string{alpnH2, alpnHTTP1}
+		// HTTP/2 requires TLS 1.2+ in practice (ALPN extension, cipher requirements)
+		minVersion = tls.VersionTLS12
+	}
+	tlsDialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: s.Timeouts.DialTimeout},
+		Config: &tls.Config{
+			ServerName:         target.Hostname,
+			InsecureSkipVerify: true, // Required for security testing
+			MinVersion:         minVersion,
+			NextProtos:         nextProtos,
+		},
+	}
+	conn, err := tlsDialer.DialContext(ctx, "tcp", targetAddr)
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s: %w", targetAddr, err)
 	}
-	defer func() { _ = conn.Close() }()
+	return conn, nil
+}
 
-	// Send raw request bytes directly
+// requireH2 verifies the TLS connection negotiated HTTP/2, closing it and erroring
+// when the server only speaks HTTP/1.1.
+func requireH2(conn net.Conn) error {
+	negotiated := conn.(*tls.Conn).ConnectionState().NegotiatedProtocol
+	if negotiated != alpnH2 {
+		_ = conn.Close()
+		return fmt.Errorf("server does not support HTTP/2 (negotiated %q); original request was HTTP/2, replay as HTTP/1.1 manually if desired", negotiated)
+	}
+	return nil
+}
+
+// setDeadlines applies the configured read and write deadlines to conn.
+func (s *Sender) setDeadlines(conn net.Conn) {
+	if s.Timeouts.ReadTimeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(s.Timeouts.ReadTimeout))
+	}
 	if s.Timeouts.WriteTimeout > 0 {
 		_ = conn.SetWriteDeadline(time.Now().Add(s.Timeouts.WriteTimeout))
 	}
-	if _, err := conn.Write(opts.RawRequest); err != nil {
+}
+
+// sendRawRequest sends raw request bytes over conn without parsing/serializing,
+// for wire fidelity on the HTTP/1.1 path, then reads the response through hooks.
+func (s *Sender) sendRawRequest(conn net.Conn, rawRequest []byte, hooks StreamHooks) (*types.RawHTTP1Response, error) {
+	if s.Timeouts.WriteTimeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(s.Timeouts.WriteTimeout))
+	}
+	if _, err := conn.Write(rawRequest); err != nil {
 		return nil, fmt.Errorf("send request: %w", err)
 	}
 
 	if s.Timeouts.ReadTimeout > 0 {
 		_ = conn.SetReadDeadline(time.Now().Add(s.Timeouts.ReadTimeout))
 	}
-	_, resp, err := readFinalResponse(bufio.NewReader(conn), method, nil)
+	return s.readStreamResponse(bufio.NewReader(conn), ExtractMethod(rawRequest), hooks)
+}
+
+// readStreamResponse reads the response head from br, fires hooks.OnHead, then
+// streams the body through hooks.OnUnit or buffers it when OnUnit is unset.
+func (s *Sender) readStreamResponse(br *bufio.Reader, method string, hooks StreamHooks) (*types.RawHTTP1Response, error) {
+	_, resp, bodyExpected, headBareLF, headBareCR, err := readFinalResponseHead(br, method, nil)
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
 	}
+	if headBareLF || headBareCR {
+		resp.Wire = &types.WireFormat{UsedBareLF: headBareLF, UsedBareCR: headBareCR}
+	}
+	if hooks.OnHead != nil {
+		hooks.OnHead(resp)
+	}
 
+	var wasChunked bool
+	if bodyExpected {
+		var trailersBareLF, trailersBareCR bool
+		if resp.Body, resp.Trailers, wasChunked, resp.Chunks, trailersBareLF, trailersBareCR, err = readResponseBodyWithWire(br, resp, hooks.OnUnit); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("read response: %w", err)
+		}
+		chunksBareLF, chunksBareCR := chunksBareFlags(resp.Chunks)
+		headBareLF = headBareLF || chunksBareLF || trailersBareLF
+		headBareCR = headBareCR || chunksBareCR || trailersBareCR
+	}
+
+	if headBareLF || headBareCR || wasChunked {
+		resp.Wire = &types.WireFormat{WasChunked: wasChunked, UsedBareLF: headBareLF, UsedBareCR: headBareCR}
+	}
 	return resp, nil
 }
 
@@ -495,9 +600,10 @@ func queryFromPath(p string) string {
 	return ""
 }
 
-// sendH2Request sends a request using HTTP/2 protocol.
+// sendH2Request sends a request using HTTP/2 protocol, delivering the response
+// through hooks (see SendStream).
 // The connection must already be established with ALPN negotiating "h2".
-func (s *Sender) sendH2Request(ctx context.Context, conn net.Conn, req *types.RawHTTP1Request, target types.Target) (*types.RawHTTP1Response, error) {
+func (s *Sender) sendH2Request(ctx context.Context, conn net.Conn, req *types.RawHTTP1Request, target types.Target, hooks StreamHooks) (*types.RawHTTP1Response, error) {
 	h2c := newH2Conn(conn)
 
 	// Create framer for writing
@@ -576,7 +682,7 @@ func (s *Sender) sendH2Request(ctx context.Context, conn net.Conn, req *types.Ra
 	}
 
 	// Read response, processing any buffered frames first
-	return s.readH2Response(framer, h2c, streamID, bufferedFrames)
+	return s.readH2Response(framer, h2c, streamID, bufferedFrames, hooks)
 }
 
 // writeH2Headers writes HEADERS and any required CONTINUATION frames.
@@ -778,7 +884,9 @@ func (s *Sender) readH2SettingsAndAck(framer *http2.Framer, h2c *h2Conn) error {
 
 // readH2Response reads an HTTP/2 response from the framer. It first processes any
 // frames buffered during flow control waiting, then continues reading from the framer.
-func (s *Sender) readH2Response(framer *http2.Framer, h2c *h2Conn, streamID uint32, bufferedFrames []http2.Frame) (*types.RawHTTP1Response, error) {
+// hooks.OnHead fires at the response headers, hooks.OnUnit per DATA frame
+// instead of accumulating the body.
+func (s *Sender) readH2Response(framer *http2.Framer, h2c *h2Conn, streamID uint32, bufferedFrames []http2.Frame, hooks StreamHooks) (*types.RawHTTP1Response, error) {
 	var headers, trailers types.Headers
 	var statusCode int
 	var body bytes.Buffer
@@ -819,12 +927,17 @@ func (s *Sender) readH2Response(framer *http2.Framer, h2c *h2Conn, streamID uint
 		}
 
 		if !gotInitialHeaders {
-			// First HEADERS block: response headers
 			if status, ok := pseudos[":status"]; ok {
 				statusCode, _ = strconv.Atoi(status)
 			}
-			headers = hdrs
-			gotInitialHeaders = true
+			// 1xx is interim: the final head is the next HEADERS block
+			if statusCode >= 200 || statusCode == 101 {
+				headers = hdrs
+				gotInitialHeaders = true
+				if hooks.OnHead != nil {
+					hooks.OnHead(buildH2ResponseWithTrailers(statusCode, headers, nil, nil))
+				}
+			}
 		} else {
 			// Subsequent HEADERS block: trailers
 			trailers = append(trailers, hdrs...)
@@ -892,20 +1005,30 @@ func (s *Sender) readH2Response(framer *http2.Framer, h2c *h2Conn, streamID uint
 				}
 			}
 
-			body.Write(f.Data())
-
-			// Check if we need to send WINDOW_UPDATE to keep data flowing
-			if connUpdate, streamUpdate := h2c.needsWindowUpdate(streamID); connUpdate > 0 || streamUpdate > 0 {
-				if connUpdate > 0 {
-					_ = framer.WriteWindowUpdate(0, connUpdate)
+			if hooks.OnUnit != nil {
+				if herr := hooks.OnUnit(f.Data(), f.Data()); herr != nil {
+					return nil, herr
 				}
-				if streamUpdate > 0 {
-					_ = framer.WriteWindowUpdate(streamID, streamUpdate)
-				}
+			} else {
+				body.Write(f.Data())
 			}
 
 			if f.StreamEnded() {
 				return buildH2ResponseWithTrailers(statusCode, headers, trailers, body.Bytes()), nil
+			}
+
+			// a failed window update stalls the stream for good, so surface it
+			if connUpdate, streamUpdate := h2c.needsWindowUpdate(streamID); connUpdate > 0 || streamUpdate > 0 {
+				if connUpdate > 0 {
+					if err := framer.WriteWindowUpdate(0, connUpdate); err != nil {
+						return nil, fmt.Errorf("send connection window update: %w", err)
+					}
+				}
+				if streamUpdate > 0 {
+					if err := framer.WriteWindowUpdate(streamID, streamUpdate); err != nil {
+						return nil, fmt.Errorf("send stream window update: %w", err)
+					}
+				}
 			}
 
 		case *http2.RSTStreamFrame:

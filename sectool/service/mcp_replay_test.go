@@ -1275,6 +1275,32 @@ func TestExecuteSend_DomainScoping(t *testing.T) {
 	})
 }
 
+func TestRejectHeldRedirects(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		args       map[string]interface{}
+		wantReject bool
+	}{
+		{name: "hold_only", args: map[string]interface{}{"hold": true}},
+		{name: "redirects_only", args: map[string]interface{}{"follow_redirects": true}},
+		{name: "neither"},
+		{name: "both", args: map[string]interface{}{"hold": true, "follow_redirects": true}, wantReject: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := rejectHeldRedirects(argRequest(tt.args))
+			if tt.wantReject {
+				require.NotNil(t, result)
+				assert.True(t, result.IsError)
+			} else {
+				assert.Nil(t, result)
+			}
+		})
+	}
+}
+
 func argRequest(args map[string]interface{}) mcp.CallToolRequest {
 	return mcp.CallToolRequest{Params: mcp.CallToolParams{Arguments: args}}
 }

@@ -125,6 +125,17 @@ func (s *ReplayHistoryStore) Complete(flowID string, respHeaders, respBody []byt
 	return ok
 }
 
+// Finish marks an already-stored replay entry completed without changing its
+// response, merging annotations over existing keys. Returns false when flowID is
+// unknown.
+func (s *ReplayHistoryStore) Finish(flowID string, completedAt time.Time, annotations map[string]any) bool {
+	ok, hook := s.finishEntry(flowID, completedAt, annotations)
+	if ok && hook != nil {
+		hook() // after unlock so the hook may re-enter the store
+	}
+	return ok
+}
+
 // completeEntry attaches a response to a stored replay entry, returning whether
 // the write succeeded and the change hook to fire.
 func (s *ReplayHistoryStore) completeEntry(flowID string, respHeaders, respBody []byte, status int, completedAt time.Time, annotations map[string]any) (bool, func()) {
@@ -138,6 +149,23 @@ func (s *ReplayHistoryStore) completeEntry(flowID string, respHeaders, respBody 
 	entry.RespHeaders = respHeaders
 	entry.RespBody = respBody
 	entry.RespStatus = status
+	return s.finishLocked(entry, completedAt, annotations)
+}
+
+// finishEntry completes a stored replay entry, leaving its response untouched.
+func (s *ReplayHistoryStore) finishEntry(flowID string, completedAt time.Time, annotations map[string]any) (bool, func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.getLocked(flowID)
+	if !ok {
+		return false, nil
+	}
+	return s.finishLocked(entry, completedAt, annotations)
+}
+
+// finishLocked stamps completion and merges annotations. Caller must hold mu.
+func (s *ReplayHistoryStore) finishLocked(entry *ReplayHistoryEntry, completedAt time.Time, annotations map[string]any) (bool, func()) {
 	if !completedAt.IsZero() {
 		entry.CompletedAt = completedAt
 	}

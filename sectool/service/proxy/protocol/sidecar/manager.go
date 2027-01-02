@@ -219,7 +219,7 @@ func (m *Manager) detachSession(s *session) {
 		// finalize the non-resuming sidecar's still-open flows off-lock
 		for id := range abandoned {
 			flow, ok := m.flows.Get(id)
-			if !ok || flow.Response != nil || !flow.CompletedAt.IsZero() {
+			if !ok || !flow.CompletedAt.IsZero() {
 				continue // gone or already completed
 			}
 			m.flows.Complete(id, nil, m.now(), map[string]any{AnnotationDisconnected: true})

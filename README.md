@@ -118,6 +118,12 @@ sectool crawl summary <session_id>
 # Replay a captured request with modifications
 sectool replay send --flow <flow_id> --set-header "X-Test: value"
 
+# Hold a stream open (SSE, long-poll) and read it as events arrive
+sectool replay send --flow <flow_id> --hold
+sectool replay get <held_flow_id> --offset 0     # prints new bytes and the next offset
+sectool replay get <held_flow_id> --offset <next_offset>
+sectool replay close <held_flow_id>
+
 # Set up out-of-band interaction testing and check for callbacks
 sectool oast create
 sectool oast poll <oast_id>
@@ -140,6 +146,7 @@ Use `sectool <command> --help` for detailed options.
 
 - **Wire-fidelity proxy** - HTTP/1.1 and HTTP/2 MITM preserving header order, casing, and protocol anomalies
 - **Replay and mutation** - Rewrite live traffic via match/replace rules or resend captured requests with modifications through an agent-optimized API
+- **Held streams** - Subscribe to SSE, long-poll, or chunked feeds with your own credentials and poll the growing response while driving activity elsewhere (cross-user leakage and event-scoping tests)
 - **Flow diffing** - Structured, content-type-aware comparison of two flows (JSON path-level, unified text, binary size) for fast report validation
 - **JS surface analysis** - extract endpoints, routes, and secrets from JavaScript/HTML bundles, then expand any call site into its usable requests
 - **Reflection detection** - Find request parameter values reflected in responses across multiple encoding variants to surface injection points

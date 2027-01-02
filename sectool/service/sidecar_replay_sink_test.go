@@ -171,6 +171,23 @@ func TestReplayRoutingSink(t *testing.T) {
 		assert.Equal(t, "mutated", entry.Annotations["phase"])
 	})
 
+	t.Run("nil_response_completion_keeps_body", func(t *testing.T) {
+		sink, _, replay := newSink()
+
+		f := replayFlow()
+		f.CompletedAt = time.Time{}
+		id := sink.Store(f)
+
+		require.True(t, sink.Complete(id, nil, f.StartedAt.Add(time.Second), map[string]any{"stream_reason": "closed"}))
+
+		entry, ok := replay.Get(id)
+		require.True(t, ok)
+		assert.Equal(t, 200, entry.RespStatus)
+		assert.Equal(t, "hello", string(entry.RespBody))
+		assert.Equal(t, time.Second, entry.Duration())
+		assert.Equal(t, "closed", entry.Annotations["stream_reason"])
+	})
+
 	t.Run("zero_duration_completion_not_in_progress", func(t *testing.T) {
 		sink, _, replay := newSink()
 

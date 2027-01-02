@@ -47,7 +47,8 @@ MCP Agent  → MCP Server → Backends (Built-in Proxy or Burp MCP, OAST, Crawle
 - `sectool/service/mcp_server.go` - MCP server setup, tool registration, workflow handling
 - `sectool/service/mcp_proxy.go` - Proxy and flow_get tool handlers (poll, flow_get, cookie_jar, rules)
 - `sectool/service/mcp_proxy_internal.go` - Internal MCP proxy tool (`_internal_history_delete`)
-- `sectool/service/mcp_replay.go` - Replay tool handlers (send, request_send)
+- `sectool/service/mcp_replay.go` - Replay tool handlers (send, request_send); `hold` routes to the held-stream path
+- `sectool/service/held_stream.go` - Held streams: registry (cap, close, server teardown), body growth into the replay entry, `stream_close` tool
 - `sectool/service/mcp_crawl.go` - Crawl tool handlers (create, seed, status, poll, sessions, stop)
 - `sectool/service/mcp_oast.go` - OAST tool handlers (create, poll, get, list, delete)
 - `sectool/service/mcp_encode.go` - Encode/decode tool handlers (url, base64, html)
@@ -107,7 +108,7 @@ MCP Agent  → MCP Server → Backends (Built-in Proxy or Burp MCP, OAST, Crawle
 - `sectool/service/proxy/filter.go` - CaptureFilter type, SetCaptureFilter/ShouldCapture
 - `sectool/service/proxy/interceptor.go` - ResponseInterceptor interface for serving canned responses in place of upstream requests
 - `sectool/service/proxy/compression.go` - gzip/deflate utilities
-- `sectool/service/proxy/sender.go` - Wire-fidelity request sender (H1 and H2)
+- `sectool/service/proxy/sender.go` - Wire-fidelity request sender (H1 and H2); `SendStream` delivers head and body units through hooks for held sends
 - `sectool/service/proxy/httputil.go` - HTTP method extraction, header grouping, and raw query modification utilities
 - `sectool/service/proxy/hpack.go` - HPACK encoder/decoder management
 
@@ -190,7 +191,7 @@ Shared JSON-RPC 2.0 contract types imported by both the SDK and the service side
 - `sectool/proxy/rule.go` - Rule CRUD command implementations
 - `sectool/crawl/flags.go` - Crawl subcommand parsing
 - `sectool/crawl/crawl.go` - Crawl command implementations
-- `sectool/replay/flags.go` - Subcommand parsing (send/get/create)
+- `sectool/replay/flags.go` - Subcommand parsing (send/get/close/create); `replay get --offset` tails a held stream
 - `sectool/replay/replay.go` - Command implementations
 - `sectool/oast/flags.go` - Subcommand parsing (create/poll/list/delete)
 - `sectool/oast/oast.go` - Command implementations
@@ -266,9 +267,17 @@ Proxy capture exclusion filters (RE2 patterns, `proxy` section):
 Streaming responses (`proxy` section):
 - Response bodies stream to the client per unit (chunk/read/DATA frame) and the flow is stored at response-head time (visible with zero `completed_at`), growing as data arrives — SSE, long-poll, and chunked downloads. `flow_get` reports `in_progress: true` while streaming; poll again for more.
 - `full_buffer` (`bool`, default `false`): when a response has body match/replace rules, buffer the whole body before applying them instead of streaming per-chunk. Streaming applies body rules per chunk (a match spanning a chunk boundary is missed); enable `full_buffer` for whole-body rule correctness. Compressed or Content-Length-framed responses with body rules always buffer regardless of this flag.
-- Scope: response bodies over H1, H2, and the proxy path. Native `replay_send`/`request_send` responses are still read fully before storing.
+- Scope: response bodies over H1, H2, and the proxy path. Native `replay_send`/`request_send` read the response fully before storing unless `hold=true`.
 
-Agent-facing bodies (`decompressForDisplay`/`previewBody`, `service/httputil.go`): tools that return a body (`flow_get`, send previews, `diff_flow`, `find_reflected`, `js_*`, body search) de-chunk then decompress it; wire headers are left unchanged and `*_size` fields exclude chunk framing (still compressed). A supported `Content-Encoding` that can't be decoded (truncated at `max_body_bytes`, or corrupt) previews as `<COMPRESSED-UNDECODABLE: …>`. Body rules decode transparently (decompress→apply→recompress); multi-value/unknown encodings and over-`max_body_bytes` bodies skip body rules.
+Held streams (`hold=true` on `replay_send`/`request_send`; native proxy and sidecar adapters, not Burp):
+- Returns at the response head with `held: true` and the `flow_id`; the body grows in the replay entry (zero `completed_at`), so `flow_get` reports `in_progress: true` until the stream ends
+- Tail reads: `flow_get` with `scope=response_body` and `resp_offset=<resp_body_next>` returns only new decoded bytes (20KB windows) instead of re-reading the head; text is returned as is, binary as base64 with `resp_body_b64: true`. Preview reads of an in-progress body carry `resp_body_next` too, so the first poll knows where to resume
+- Compressed bodies still streaming: `flow_get` returns the decoded prefix so far with `resp_body_partial: true` (bounded by `proxy.MaxDecompressBytes`); once complete the body decodes normally. zstd decodes whole blocks only, so a partial block reads as undecodable with a `note`
+- Teardown: proxy `read_timeout_secs` of idle, a per-server hold cap (oldest closed), `stream_close` by flow_id (CLI `replay close`; sidecar-held streams are adapter-owned), or server shutdown; the final flow carries `stream_reason` (`closed` for `stream_close`, `conn_closed`, `hold_cap`, `stream_idle`, `upstream_error`)
+- Stored body capped by `max_body_bytes`; `follow_redirects` is rejected with `hold`. Burp does not support hold
+- Sidecar adapters: `replay_send` passes `hold` through `sidecar_send`; the adapter returns at its response head with a flow that has no `completed_at` and completes it via `push_flow` re-target (adapter-owned teardown). `held` follows the stored outcome, so an adapter returning a completed flow is not reported as held
+
+Agent-facing bodies (`decompressForDisplay`/`previewBody`, `service/httputil.go`): tools that return a body (`flow_get`, send previews, `diff_flow`, `find_reflected`, `js_*`, body search) de-chunk then decompress it; wire headers are left unchanged and `*_size` fields exclude chunk framing (still compressed). Decoding is capped at `proxy.MaxDecompressBytes` (64MiB, compression-bomb guard). A supported `Content-Encoding` that can't be decoded (truncated at `max_body_bytes`, over the cap, or corrupt) previews as `<COMPRESSED-UNDECODABLE: …>`. Body rules decode transparently (decompress→apply→recompress); multi-value/unknown encodings, over-`max_body_bytes` bodies, and bodies whose decoded size exceeds the cap skip body rules.
 
 Interim (1xx) responses, HTTP/1.1:
 - The proxy answers `Expect: 100-continue` itself, before reading the request body (H1 buffers the whole request, so waiting on the origin would deadlock the client). The `Expect` header still reaches the origin unchanged and a `417` is relayed normally, but the client's upload is no longer gated by it; use `request_send`/`replay_send` to probe origin `Expect` handling directly.
@@ -283,6 +292,7 @@ Bundles at `./sectool-requests/<flow_id>/`: `request.http` (headers + body place
 
 **Backend Interfaces (`sectool/service/backend.go`):**
 - `HttpBackend` - proxy history (get/regex), request sending, match/replace rules CRUD
+- `HeldSender` - optional `HttpBackend` capability: `SendRequestHeld` streams a held response through head and body-unit hooks (native proxy only)
 - `ResponderBackend` - custom canned-response registration by host/path (port- and scheme-agnostic); native proxy only
 - `OastBackend` - OAST session create/delete, event polling, session listing
 - `CrawlerBackend` - crawl session lifecycle and result retrieval
@@ -300,7 +310,7 @@ Bundles at `./sectool-requests/<flow_id>/`: `request.http` (headers + body place
 
 - `workflow` - select mode (explore/test-report) for task-specific instructions
 - `proxy_poll` - query proxy history: summary or list with filters
-- `flow_get` - full request/response for any flow (proxy, replay, or crawl)
+- `flow_get` - full request/response for any flow (proxy, replay, or crawl); `resp_offset` windows the response body for tail reads
 - `cookie_jar` - extract and deduplicate cookies; overview without filters, full values and JWT decode with name/domain filter
 - `proxy_rule_list` - list match/replace rules
 - `proxy_rule_add` - add match/replace rule
@@ -314,8 +324,9 @@ Bundles at `./sectool-requests/<flow_id>/`: `request.http` (headers + body place
 - `crawl_poll` - query results: summary, flows, forms, or errors
 - `crawl_sessions` - list all crawl sessions
 - `crawl_stop` - stop a running crawl session
-- `replay_send` - send with modifications; returns flow_id for use with flow_get
-- `request_send` - send new HTTP request from scratch; returns flow_id for use with flow_get
+- `replay_send` - send with modifications; returns flow_id for use with flow_get. `hold=true` keeps the response stream open
+- `request_send` - send new HTTP request from scratch; returns flow_id for use with flow_get. `hold=true` keeps the response stream open
+- `stream_close` - close a held stream (hold) by flow_id; sidecar-held streams are adapter-owned
 - `oast_create` - create OAST session for out-of-band testing; optional `redirect_target` for 307 redirect responses (server-dependent)
 - `oast_poll` - poll events: summary or list
 - `oast_get` - structured event details; optional `fields` filter (dest, headers, body)

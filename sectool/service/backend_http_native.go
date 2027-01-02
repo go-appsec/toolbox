@@ -10,8 +10,10 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-analyze/bulk"
 	"github.com/go-appsec/toolbox/pkg/mutate"
@@ -70,6 +72,7 @@ type nativeStoredRule struct {
 
 // Compile-time interface checks
 var _ HttpBackend = (*NativeProxyBackend)(nil)
+var _ HeldSender = (*NativeProxyBackend)(nil)
 var _ types.RuleApplier = (*NativeProxyBackend)(nil)
 var _ proxy.ResponseInterceptor = (*NativeProxyBackend)(nil)
 var _ ResponderBackend = (*NativeProxyBackend)(nil)
@@ -276,6 +279,7 @@ func (b *NativeProxyBackend) GetProxyHistory(ctx context.Context, count int, aft
 			Annotations:       entry.Annotations,
 			InvokedBy:         entry.InvokedBy,
 			SidecarInstanceID: entry.SidecarInstanceID,
+			InProgress:        entry.CompletedAt.IsZero(),
 		})
 	}
 
@@ -300,6 +304,7 @@ func (b *NativeProxyBackend) GetProxyHistoryMeta(ctx context.Context, count int,
 			Scheme:            m.Scheme,
 			Port:              m.Port,
 			ContentType:       m.ContentType,
+			InProgress:        m.InProgress,
 			Annotations:       m.Annotations,
 			InvokedBy:         m.InvokedBy,
 			SidecarInstanceID: m.SidecarInstanceID,
@@ -363,6 +368,61 @@ func (b *NativeProxyBackend) DeleteProxyEntries(ctx context.Context, flowIDs []s
 }
 
 func (b *NativeProxyBackend) SendRequest(ctx context.Context, name string, req SendRequestInput) (*SendRequestResult, error) {
+	opts, modifiedRequest, sender := b.prepareSend(req)
+
+	var result *proxy.SendResult
+	var err error
+	if req.FollowRedirects {
+		result, err = sender.SendWithRedirects(ctx, opts)
+		if err == nil {
+			modifiedRequest = result.ModifiedRequest
+		}
+	} else {
+		result, err = sender.Send(ctx, opts)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Response rules are NOT applied here, they modify browser-bound proxy traffic,
+	// not programmatic send results where the caller needs raw server responses
+
+	var buf bytes.Buffer
+	return &SendRequestResult{
+		Headers:         result.Response.SerializeHeaders(&buf),
+		Body:            result.Response.Body,
+		Duration:        result.Duration,
+		ModifiedRequest: modifiedRequest,
+	}, nil
+}
+
+// SendRequestHeld streams the response of req through hooks, applying request
+// rules as SendRequest does. The head's Duration measures the time to the head.
+func (b *NativeProxyBackend) SendRequestHeld(ctx context.Context, req SendRequestInput, hooks SendHooks) error {
+	opts, modifiedRequest, sender := b.prepareSend(req)
+	start := time.Now()
+	return sender.SendStream(ctx, opts, proxy.StreamHooks{
+		OnHead: func(resp *types.RawHTTP1Response) {
+			var buf bytes.Buffer
+			headers := resp.SerializeHeaders(&buf)
+			// the body streams separately, so the serializer cannot size it
+			if cl := resp.GetHeader("Content-Length"); cl != "" && !strings.Contains(strings.ToLower(resp.GetHeader("Transfer-Encoding")), "chunked") {
+				headers = insertBeforeBlankLine(headers, "Content-Length: "+cl)
+			}
+			hooks.OnHead(&SendRequestResult{
+				Headers:         headers,
+				Duration:        time.Since(start),
+				ModifiedRequest: modifiedRequest,
+			})
+		},
+		OnUnit: func(decoded, _ []byte) error { return hooks.OnUnit(decoded) },
+	})
+}
+
+// prepareSend applies request rules for a non-redirect send (the sender applies
+// them per hop otherwise) and returns the wire options, the post-rule request
+// bytes (nil when unchanged), and a configured sender.
+func (b *NativeProxyBackend) prepareSend(req SendRequestInput) (proxy.SendOptions, []byte, *proxy.Sender) {
 	protocol := req.Protocol
 	if protocol == "" {
 		protocol = "http/1.1"
@@ -402,31 +462,7 @@ func (b *NativeProxyBackend) SendRequest(ctx context.Context, name string, req S
 	if b.hasRequestRules() {
 		sender.RequestRuleApplier = b.ApplyRequestRules
 	}
-
-	var result *proxy.SendResult
-	var err error
-	if req.FollowRedirects {
-		result, err = sender.SendWithRedirects(ctx, opts)
-		if err == nil {
-			modifiedRequest = result.ModifiedRequest
-		}
-	} else {
-		result, err = sender.Send(ctx, opts)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	// Response rules are NOT applied here, they modify browser-bound proxy traffic,
-	// not programmatic send results where the caller needs raw server responses
-
-	var buf bytes.Buffer
-	return &SendRequestResult{
-		Headers:         result.Response.SerializeHeaders(&buf),
-		Body:            result.Response.Body,
-		Duration:        result.Duration,
-		ModifiedRequest: modifiedRequest,
-	}, nil
+	return opts, modifiedRequest, sender
 }
 
 func (b *NativeProxyBackend) ListRules(ctx context.Context, websocket bool) ([]protocol.RuleEntry, error) {

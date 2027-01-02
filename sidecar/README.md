@@ -692,9 +692,19 @@ Pushed once at registration (before the `register` result, even when the list is
 
 The method behind agent `replay_send` and the destination side of `invoke_adapter`. Never called by agents directly.
 
-**params:** `flow_id` (string, optional, set to replay), `flow` (`Flow`, the resolved source passed inline on replay), `destination` (string, optional `scheme://host[:port]` routing override), `target` / `payload` (raw JSON, for origination), `mutations` (`[Mutation]`), `follow_redirects` (bool, optional), `force` (bool, optional), `wait_for_response` (bool, optional, default true), `stream_strategy` (string, optional — `per_chunk` (default) replays a stream's children in order, `collapsed` merges them; adapters whose protocol forbids reordering reject `collapsed`).
+**params:** `flow_id` (string, optional, set to replay), `flow` (`Flow`, the resolved source passed inline on replay), `destination` (string, optional `scheme://host[:port]` routing override), `target` / `payload` (raw JSON, for origination), `mutations` (`[Mutation]`), `follow_redirects` (bool, optional), `force` (bool, optional), `wait_for_response` (bool, optional, default true), `stream_strategy` (string, optional — `per_chunk` (default) replays a stream's children in order, `collapsed` merges them; adapters whose protocol forbids reordering reject `collapsed`), `hold` (bool, optional, see below).
 
 **result:** `new_flow_ids` (`[string]`), `writes` (`[StreamWrite]`, optional first outbound bytes), `response` (`FlowMessage`, when waited).
+
+With `hold`, the agent asked to keep the response stream open (SSE, long-poll, push-style feeds). Return at the response head instead of waiting for the body:
+
+- Push the flow with `response` set to the head (status and headers, no body), no `completed_at`, and `parent_flow_id` set to the source flow (`p.FlowID`) so sectool files it into replay history. Without the parent it lands in proxy history and `replay_send` reports `held: false`.
+- Return its `flow_id` in `new_flow_ids` and keep the exchange alive. sectool reports the flow as `in_progress` until you complete it.
+- As the body arrives, re-target the flow with `push_flow` carrying the accumulated `response.body` (what native held sends do). That is the only form the agent's hold hint polls. A re-target without `response` keeps the body already stored.
+- Child-flow events are possible, but the held flow's body then stays empty: set each child's `parent_flow_id` to the held flow id. The agent finds them through `proxy_poll(parent_flow_id=...)`, not `flow_get` on the held flow.
+- Complete with a final `push_flow` re-target setting `completed_at` when the stream ends. The adapter owns the connection and its teardown (idle timeout, caps), since sectool holds no handle to close it.
+
+`held: true` is reported only when the returned flow has no `completed_at`, so returning a completed flow despite `hold` tells the agent there is nothing to poll. Without `hold`, keep today's behavior: return only after the response completes.
 
 #### invoke_tool (sectool → sidecar)
 
@@ -751,6 +761,8 @@ A `ping` request (has `id`) is answered with an empty `{}` result. A `ping` noti
 All fields `omitempty`. `annotations` is a free-form object the sidecar owns; sectool stores it verbatim. Replay classification is not annotation-driven: sectool files a pushed flow into replay history when its `parent_flow_id` is the source of an in-flight replay (see [Replay and origination](#replay-and-origination-onsidecarsend)).
 
 Timestamps are RFC 3339 strings. An empty `flow_id` is first emission (sectool assigns); set `flow_id` to re-target an existing flow for two-phase completion or teardown. A `push_flow` result with an empty `flow_id` means the flow was not captured (operator capture filter), so it cannot be re-targeted or referenced.
+
+A flow pushed without `completed_at` is in progress: `flow_get` reports `in_progress: true` with a poll hint until a `push_flow` re-target supplies `completed_at`. That is the held-stream shape `sidecar_send` with `hold` returns (see [sidecar_send](#sidecar_send-sectool--sidecar)).
 
 #### FlowMessage
 

@@ -41,6 +41,9 @@ type FlowGetOpts struct {
 	Scope    string
 	Pattern  string
 	FullBody bool // base64-encoded for exact export
+	// RespOffset returns the response body from this byte offset (decoded, base64),
+	// capped with RespBodyNext for resumption. Nil uses the default preview.
+	RespOffset *int
 }
 
 // RuleAddOpts are options for ProxyRuleAdd.
@@ -73,6 +76,7 @@ type ReplaySendOpts struct {
 	FollowRedirects bool
 	Force           bool
 	StreamStrategy  string
+	Hold            bool // return at the response head and poll FlowGet for the growing body
 }
 
 // RequestSendOpts are options for RequestSend.
@@ -83,6 +87,7 @@ type RequestSendOpts struct {
 	Body            string
 	FollowRedirects bool
 	Force           bool
+	Hold            bool // return at the response head and poll FlowGet for the growing body
 }
 
 // =============================================================================

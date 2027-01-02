@@ -38,6 +38,8 @@ type FlowEntry struct {
 	Annotations       map[string]any `json:"annotations,omitempty"`
 	InvokedBy         string         `json:"invoked_by,omitempty"`
 	SidecarInstanceID string         `json:"sidecar_instance_id,omitempty"`
+	// InProgress marks a flow whose response has not completed (streaming or held) and whose body grows across polls.
+	InProgress bool `json:"in_progress,omitempty"`
 }
 
 // RequestLine contains path and version from the HTTP request line.
@@ -105,6 +107,17 @@ type FlowGetResponse struct {
 	Annotations       map[string]any `json:"annotations,omitempty"`
 	InvokedBy         string         `json:"invoked_by,omitempty"`
 	SidecarInstanceID string         `json:"sidecar_instance_id,omitempty"`
+	// InProgress marks a streaming response whose body grows across polls, with a Hint for polling.
+	InProgress bool   `json:"in_progress,omitempty"`
+	Hint       string `json:"hint,omitempty"`
+	// RespBodyNext is the decoded byte offset to pass as resp_offset for the next window,
+	// set on resp_offset reads and on preview reads of an in-progress body.
+	RespBodyNext *int `json:"resp_body_next,omitempty"`
+	// RespBodyB64 marks an offset window returned base64-encoded (binary content).
+	RespBodyB64 bool `json:"resp_body_b64,omitempty"`
+	// RespBodyPartial marks a decoded prefix of a compressed body still streaming, so
+	// its tail may be incomplete until more arrives.
+	RespBodyPartial bool `json:"resp_body_partial,omitempty"`
 }
 
 // =============================================================================
@@ -124,11 +137,19 @@ type ResponseDetails struct {
 // Replay Types
 // =============================================================================
 
-// ReplaySendResponse is the response for replay_send.
+// ReplaySendResponse is the response for replay_send and request_send.
 type ReplaySendResponse struct {
 	FlowID   string `json:"flow_id"`
-	Duration string `json:"duration"`
+	Duration string `json:"duration"` // time to the response head when Held
 	ResponseDetails
+	// Held marks a stream left open after the response head (hold), with a Hint for polling.
+	Held bool   `json:"held,omitempty"`
+	Hint string `json:"hint,omitempty"`
+}
+
+// StreamCloseResponse is the response for stream_close.
+type StreamCloseResponse struct {
+	FlowID string `json:"flow_id"`
 }
 
 // =============================================================================

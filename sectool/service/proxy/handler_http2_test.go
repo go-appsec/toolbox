@@ -307,11 +307,11 @@ func TestStoreStreamInHistory(t *testing.T) {
 
 	t.Run("truncated_reason", func(t *testing.T) {
 		p, history := newProxy()
-		p.storeStreamInHistory(newStream(), reasonUpstreamError)
+		p.storeStreamInHistory(newStream(), ReasonUpstreamError)
 
 		entry := firstEntry(t, history)
 		assert.Equal(t, true, entry.Annotations[annStreamTruncated])
-		assert.Equal(t, reasonUpstreamError, entry.Annotations[annStreamReason])
+		assert.Equal(t, ReasonUpstreamError, entry.Annotations[annStreamReason])
 	})
 
 	t.Run("body_truncated_on_clean_close", func(t *testing.T) {
@@ -330,7 +330,7 @@ func TestStoreStreamInHistory(t *testing.T) {
 		p, history := newProxy()
 		stream := newStream()
 		stream.statusCode = 0
-		p.storeStreamInHistory(stream, reasonConnClosed)
+		p.storeStreamInHistory(stream, ReasonConnClosed)
 
 		assert.Equal(t, 0, history.Count())
 	})
@@ -343,14 +343,14 @@ func TestStoreStreamInHistory(t *testing.T) {
 		require.NotEmpty(t, stream.flowID)
 		flowID := stream.flowID
 
-		p.storeStreamInHistory(stream, reasonConnClosed)
-		p.storeStreamInHistory(stream, reasonConnClosed) // repeat teardown path
+		p.storeStreamInHistory(stream, ReasonConnClosed)
+		p.storeStreamInHistory(stream, ReasonConnClosed) // repeat teardown path
 
 		assert.Equal(t, 1, history.Count())
 		flow, ok := history.Get(flowID)
 		require.True(t, ok)
 		assert.False(t, flow.CompletedAt.IsZero())
-		assert.Equal(t, reasonConnClosed, flow.Annotations[annStreamReason])
+		assert.Equal(t, ReasonConnClosed, flow.Annotations[annStreamReason])
 	})
 }
 

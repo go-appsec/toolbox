@@ -461,7 +461,7 @@ func (h *http1Handler) forwardBuffered(clientConn net.Conn, upstreamReader *bufi
 				resp.SetBody(resp.Body[:h.maxBodyBytes])
 			}
 			resp.Chunks = nil // partial frames are not retained
-			h.storeEntry(target, req, resp, interim, startTime, truncationAnnotations(reasonUpstreamError, false))
+			h.storeEntry(target, req, resp, interim, startTime, TruncationAnnotations(ReasonUpstreamError, false))
 			return false
 		}
 		chunksBareLF, chunksBareCR := chunksBareFlags(resp.Chunks)
@@ -525,14 +525,12 @@ func (h *http1Handler) forwardStreaming(clientConn, upstreamConn net.Conn, upstr
 	if _, werr := clientConn.Write(resp.SerializeHead(&headBuf)); werr != nil {
 		log.Printf("proxy: failed to send response head to client: %v", werr)
 		if captured {
-			h.completeStreamFlow(flowID, resp, nil, time.Now(), map[string]any{annStreamTruncated: true, annStreamReason: reasonClientDisconnect})
+			h.completeStreamFlow(flowID, resp, nil, time.Now(), map[string]any{annStreamTruncated: true, annStreamReason: ReasonClientDisconnect})
 		}
 		return false
 	}
 
-	var histBody bytes.Buffer
-	var truncated bool
-	throttle := newFlushThrottle()
+	hist := NewStreamBuffer(h.maxBodyBytes)
 	// client write failure; preferred over readErr to classify a disconnect
 	var clientErr error
 
@@ -568,13 +566,8 @@ func (h *http1Handler) forwardStreaming(clientConn, upstreamConn net.Conn, upstr
 			_ = upstreamConn.SetReadDeadline(time.Now().Add(max(h.timeouts.ReadTimeout, streamIdleTimeout)))
 		}
 
-		appendCapped(&histBody, out, h.maxBodyBytes, &truncated)
-		if captured {
-			now := time.Now()
-			if throttle.should(histBody.Len(), now) {
-				h.completeStreamFlow(flowID, resp, histBody.Bytes(), time.Time{}, nil)
-				throttle.mark(histBody.Len(), now)
-			}
+		if hist.Append(out) && captured {
+			h.completeStreamFlow(flowID, resp, hist.Bytes(), time.Time{}, nil)
 		}
 		return nil
 	}
@@ -621,7 +614,7 @@ func (h *http1Handler) forwardStreaming(clientConn, upstreamConn net.Conn, upstr
 
 	if captured {
 		resp.Trailers = trailers
-		h.completeStreamFlow(flowID, resp, histBody.Bytes(), time.Now(), streamAnnotations(clientErr, readErr, bodyComplete, truncated))
+		h.completeStreamFlow(flowID, resp, hist.Bytes(), time.Now(), streamAnnotations(clientErr, readErr, bodyComplete, hist.Truncated()))
 	}
 
 	if clientErr != nil || resp.CloseDelimited || !bodyComplete {
@@ -666,26 +659,6 @@ func (h *http1Handler) capBody(req *types.RawHTTP1Request) {
 	}
 }
 
-// appendCapped appends data to buf up to maxBytes, setting truncated when the cap
-// is reached. maxBytes <= 0 means no limit.
-func appendCapped(buf *bytes.Buffer, data []byte, maxBytes int, truncated *bool) {
-	if maxBytes <= 0 {
-		buf.Write(data)
-		return
-	}
-	room := maxBytes - buf.Len()
-	if room <= 0 {
-		*truncated = true
-		return
-	}
-	if len(data) > room {
-		buf.Write(data[:room])
-		*truncated = true
-		return
-	}
-	buf.Write(data)
-}
-
 // lastChunkFrame returns the final recorded chunk frame, or nil when none.
 func lastChunkFrame(chunks []types.ChunkFrame) *types.ChunkFrame {
 	if len(chunks) == 0 {
@@ -699,15 +672,15 @@ func lastChunkFrame(chunks []types.ChunkFrame) *types.ChunkFrame {
 func streamAnnotations(clientErr, readErr error, bodyComplete, truncated bool) map[string]any {
 	var reason string
 	if clientErr != nil {
-		reason = reasonClientDisconnect
+		reason = ReasonClientDisconnect
 	} else if !bodyComplete {
 		if isTimeoutError(readErr) { // idle stream, not an error
-			reason = reasonStreamIdle
+			reason = ReasonStreamIdle
 		} else {
-			reason = reasonUpstreamError
+			reason = ReasonUpstreamError
 		}
 	}
-	return truncationAnnotations(reason, truncated)
+	return TruncationAnnotations(reason, truncated)
 }
 
 // HandleTLS handles HTTP/1.1 traffic over already-established TLS connections.

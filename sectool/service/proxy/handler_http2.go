@@ -298,7 +298,7 @@ func (h *http2Handler) Handle(ctx context.Context, clientConn *tls.Conn, clientR
 
 	// Finalize any stream still open at connection teardown
 	for _, stream := range proxy.streams.all() {
-		proxy.storeStreamInHistory(stream, reasonConnClosed)
+		proxy.storeStreamInHistory(stream, ReasonConnClosed)
 	}
 }
 
@@ -702,7 +702,7 @@ func (p *h2Proxy) processHeaders(buf *bytes.Buffer, streamID uint32, block []byt
 					log.Printf("h2: body rule application failed: %v", err)
 					// Send RST_STREAM to destination to signal error
 					p.sendRSTStream(buf, dst, streamID, http2.ErrCodeInternal)
-					p.storeStreamInHistory(stream, reasonUpstreamError)
+					p.storeStreamInHistory(stream, ReasonUpstreamError)
 					p.cleanupStream(streamID)
 					return
 				}
@@ -770,9 +770,9 @@ func (p *h2Proxy) handleDataFrame(buf *bytes.Buffer, f *http2.DataFrame, src, ds
 				_ = framer.WriteRSTStream(streamID, http2.ErrCodeFlowControl)
 				src.enqueueWrite(p.ctx, buf.Bytes())
 				// src is the violating peer
-				reason := reasonUpstreamError
+				reason := ReasonUpstreamError
 				if fromClient {
-					reason = reasonClientDisconnect
+					reason = ReasonClientDisconnect
 				}
 				if s, ok := p.streams.get(streamID); ok {
 					p.storeStreamInHistory(s, reason)
@@ -914,7 +914,7 @@ func (p *h2Proxy) handleDataFrame(buf *bytes.Buffer, f *http2.DataFrame, src, ds
 			log.Printf("h2: body rule application failed: %v", err)
 			// Send RST_STREAM to destination to signal error
 			p.sendRSTStream(buf, dst, streamID, http2.ErrCodeInternal)
-			p.storeStreamInHistory(stream, reasonUpstreamError)
+			p.storeStreamInHistory(stream, ReasonUpstreamError)
 			p.cleanupStream(streamID)
 			return
 		}
@@ -932,7 +932,7 @@ func (p *h2Proxy) handleDataFrame(buf *bytes.Buffer, f *http2.DataFrame, src, ds
 		if err != nil {
 			log.Printf("h2: body rule application failed: %v", err)
 			p.sendRSTStream(buf, dst, streamID, http2.ErrCodeInternal)
-			p.storeStreamInHistory(stream, reasonUpstreamError)
+			p.storeStreamInHistory(stream, ReasonUpstreamError)
 			p.cleanupStream(streamID)
 			return
 		}
@@ -1183,9 +1183,9 @@ func (p *h2Proxy) handleGoAwayFrame(buf *bytes.Buffer, f *http2.GoAwayFrame, dst
 // handleRSTStreamFrame forwards RST_STREAM and cleans up stream. fromClient picks
 // the truncation reason recorded on a captured stream.
 func (p *h2Proxy) handleRSTStreamFrame(buf *bytes.Buffer, f *http2.RSTStreamFrame, dst *h2Conn, fromClient bool) {
-	reason := reasonUpstreamError
+	reason := ReasonUpstreamError
 	if fromClient {
-		reason = reasonClientDisconnect
+		reason = ReasonClientDisconnect
 	}
 
 	// Reset is bidirectional: drop any DATA still queued for either pump
@@ -1498,7 +1498,7 @@ func (p *h2Proxy) pumpDataFrame(buf *bytes.Buffer, dst, src *h2Conn, item h2Work
 				p.sendRSTStream(buf, dst, streamID, http2.ErrCodeFlowControl)
 				p.sendRSTStream(buf, src, streamID, http2.ErrCodeFlowControl)
 				if s, ok := p.streams.get(streamID); ok {
-					p.storeStreamInHistory(s, reasonFlowStall)
+					p.storeStreamInHistory(s, ReasonFlowControlStall)
 				}
 				p.cleanupStream(streamID)
 				if item.replenish {
@@ -1576,7 +1576,7 @@ func (p *h2Proxy) storeStreamInHistory(stream *h2Stream, reason string) {
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 
-	ann := truncationAnnotations(reason, stream.respBodyHistTruncated)
+	ann := TruncationAnnotations(reason, stream.respBodyHistTruncated)
 	if stream.flowID != "" {
 		p.handler.history.Complete(stream.flowID, stream.responseMessageLocked(), time.Now(), ann)
 		return
@@ -1616,11 +1616,10 @@ func (p *h2Proxy) storeH2StreamHead(stream *h2Stream) {
 func (p *h2Proxy) maybeCompleteH2Stream(stream *h2Stream, flowID string) {
 	stream.mu.Lock()
 	now := time.Now()
-	if !stream.respFlush.should(stream.respBody.Len(), now) {
+	if !stream.respFlush.due(stream.respBody.Len(), now) {
 		stream.mu.Unlock()
 		return
 	}
-	stream.respFlush.mark(stream.respBody.Len(), now)
 	resp := stream.responseMessageLocked()
 	stream.mu.Unlock()
 
@@ -1755,7 +1754,7 @@ func (p *h2Proxy) cleanupStaleStreams() {
 					_ = framer.WriteRSTStream(streamID, http2.ErrCodeCancel)
 					p.upstream.enqueueWrite(p.ctx, buf.Bytes())
 
-					p.storeStreamInHistory(stream, reasonStreamIdle)
+					p.storeStreamInHistory(stream, ReasonStreamIdle)
 					p.cleanupStream(streamID)
 				}
 			}

@@ -38,21 +38,20 @@ func (s *replayRoutingSink) Store(flow *types.Flow) string {
 }
 
 // Complete attaches a response to an already-stored flow, routing replay-owned
-// flow ids (unknown to proxy history) to the replay store.
+// flow ids (unknown to proxy history) to the replay store. A nil resp completes
+// the flow without changing its stored response.
 func (s *replayRoutingSink) Complete(flowID string, resp *types.Message, completedAt time.Time, annotations map[string]any) bool {
 	if s.history.Complete(flowID, resp, completedAt, annotations) {
 		return true
 	}
-	var status int
-	var respHeaders, respBody []byte
-	if resp != nil {
-		status = resp.StatusCode
-		var buf bytes.Buffer
-		respHeaders, respBody = splitHeadersBody((&types.Flow{Response: resp}).FormatResponse(&buf))
-		respHeaders = slices.Clone(respHeaders)
-		respBody = slices.Clone(respBody)
+	if resp == nil {
+		return s.replay.Finish(flowID, completedAt, annotations)
 	}
-	return s.replay.Complete(flowID, respHeaders, respBody, status, completedAt, annotations)
+	var buf bytes.Buffer
+	respHeaders, respBody := splitHeadersBody((&types.Flow{Response: resp}).FormatResponse(&buf))
+	respHeaders = slices.Clone(respHeaders)
+	respBody = slices.Clone(respBody)
+	return s.replay.Complete(flowID, respHeaders, respBody, resp.StatusCode, completedAt, annotations)
 }
 
 // SetInvokedBy attributes an already-stored flow to its originating sidecar, routing

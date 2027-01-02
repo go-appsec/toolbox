@@ -612,6 +612,16 @@ func TestHandleFlowGet(t *testing.T) {
 		assert.Equal(t, "resp body here", string(decodedBody))
 	})
 
+	t.Run("resp_offset_with_pattern_rejected", func(t *testing.T) {
+		result := CallMCPTool(t, mcpClient, "flow_get", map[string]interface{}{
+			"flow_id":     flowID,
+			"resp_offset": 0,
+			"pattern":     "body",
+		})
+		assert.True(t, result.IsError)
+		assert.Contains(t, ExtractMCPText(t, result), "resp_offset cannot be combined with pattern")
+	})
+
 	t.Run("chunked_size", func(t *testing.T) {
 		const framedBody = "5\r\nhello\r\n0\r\n\r\n" // de-chunks to "hello" (5 bytes)
 		chunkedID := mockHTTP.AddProxyEntry(
@@ -629,14 +639,14 @@ func TestHandleFlowGet(t *testing.T) {
 	t.Run("stored_http_scheme", func(t *testing.T) {
 		// Plaintext upstream on a non-80 port: stored scheme must win over inference
 		httpFlowID := mockHTTP.AddProxyEntryScheme(
-			"GET /app HTTP/1.1\r\nHost: 192.168.1.100:3000\r\n\r\n",
+			"GET /app HTTP/1.1\r\nHost: 192.0.2.1:3000\r\n\r\n",
 			"HTTP/1.1 200 OK\r\n\r\n",
 			"http", 3000,
 		)
 
 		listResp := CallMCPToolJSONOK[protocol.ProxyPollResponse](t, mcpClient, "proxy_poll", map[string]interface{}{
 			"output_mode": "flows",
-			"host":        "192.168.1.100:3000",
+			"host":        "192.0.2.1:3000",
 		})
 		require.NotEmpty(t, listResp.Flows)
 		assert.Equal(t, "http", listResp.Flows[0].Scheme)
@@ -645,7 +655,7 @@ func TestHandleFlowGet(t *testing.T) {
 		resp := CallMCPToolJSONOK[protocol.FlowGetResponse](t, mcpClient, "flow_get", map[string]interface{}{
 			"flow_id": httpFlowID,
 		})
-		assert.Equal(t, "http://192.168.1.100:3000/app", resp.URL)
+		assert.Equal(t, "http://192.0.2.1:3000/app", resp.URL)
 	})
 
 	t.Run("legacy_entry_infers_scheme", func(t *testing.T) {

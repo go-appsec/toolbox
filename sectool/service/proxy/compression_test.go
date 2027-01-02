@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -233,6 +234,29 @@ func TestDecompress(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("decoded_cap", func(t *testing.T) {
+		// over the cap decompression fails rather than returning a prefix
+		payload := bytes.Repeat([]byte("bomb"), 12_000)
+		for _, enc := range []struct {
+			data     []byte
+			encoding string
+		}{
+			{gzipBytes(t, payload), "gzip"},
+			{deflateBytes(t, payload), "deflate"},
+			{zlibBytes(t, payload), "deflate"},
+			{brotliBytes(t, payload), "br"},
+			{zstdBytes(t, payload), "zstd"},
+		} {
+			got, wasCompressed := decompress(enc.data, enc.encoding, len(payload)-1)
+			assert.True(t, wasCompressed, enc.encoding)
+			assert.Nil(t, got, enc.encoding)
+
+			got, wasCompressed = decompress(enc.data, enc.encoding, len(payload))
+			assert.True(t, wasCompressed, enc.encoding)
+			assert.Equal(t, payload, got, enc.encoding)
+		}
+	})
 }
 
 func TestCompress(t *testing.T) {
@@ -407,6 +431,61 @@ func TestDecompressZlibFallback(t *testing.T) {
 
 	assert.True(t, wasCompressed)
 	assert.Equal(t, originalData, got)
+}
+
+func TestDecompressPrefix(t *testing.T) {
+	t.Parallel()
+
+	payload := make([]byte, 0, 256<<10)
+	for i := range 4000 {
+		payload = append(payload, fmt.Sprintf("line %d: the quick brown fox jumps over the lazy dog %d\n", i, i*7919)...)
+	}
+	encoded := map[string]struct {
+		data     []byte
+		encoding string
+	}{
+		"gzip":    {gzipBytes(t, payload), "gzip"},
+		"deflate": {deflateBytes(t, payload), "deflate"},
+		"zlib":    {zlibBytes(t, payload), "deflate"},
+		"brotli":  {brotliBytes(t, payload), "br"},
+		"zstd":    {zstdBytes(t, payload), "zstd"},
+	}
+
+	// a truncated stream decodes to a prefix of the full output
+	for name, enc := range encoded {
+		t.Run(name, func(t *testing.T) {
+			out, ok := DecompressPrefix(enc.data[:len(enc.data)/4], enc.encoding, 0)
+			require.True(t, ok)
+			assert.True(t, bytes.HasPrefix(payload, out))
+		})
+	}
+
+	t.Run("partial_output", func(t *testing.T) {
+		// zstd decodes whole blocks only, so it yields nothing until one completes
+		for _, name := range []string{"gzip", "deflate", "zlib", "brotli"} {
+			enc := encoded[name]
+			out, ok := DecompressPrefix(enc.data[:len(enc.data)/4], enc.encoding, 0)
+			require.True(t, ok)
+			assert.NotEmpty(t, out, name)
+			assert.Less(t, len(out), len(payload), name)
+		}
+	})
+
+	t.Run("capped", func(t *testing.T) {
+		out, ok := DecompressPrefix(encoded["gzip"].data, "gzip", 1000)
+		require.True(t, ok)
+		assert.Len(t, out, 1000)
+	})
+
+	t.Run("incomplete_header", func(t *testing.T) {
+		_, ok := DecompressPrefix(encoded["gzip"].data[:5], "gzip", 0)
+		assert.False(t, ok)
+	})
+
+	t.Run("unsupported", func(t *testing.T) {
+		_, ok := DecompressPrefix(encoded["gzip"].data, "gzip, br", 0)
+		assert.False(t, ok)
+	})
 }
 
 func gzipBytes(t *testing.T, data []byte) []byte {

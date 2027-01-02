@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -303,16 +304,22 @@ func isFormEncodedContentType(ct string) bool {
 	return strings.EqualFold(strings.TrimSpace(ct), mimeFormURLEncoded)
 }
 
-// decompressForDisplay transfer-decodes (de-chunks) then content-decodes body per the
-// Transfer-Encoding and Content-Encoding in headers.
-// Returns the decoded body, or the original body with undecodable=true when a supported
-// Content-Encoding is present but could not be decoded.
-func decompressForDisplay(body []byte, headers string) (out []byte, undecodable bool) {
+// dechunkBody removes chunked transfer framing when the headers call for it.
+func dechunkBody(body []byte, headers string) []byte {
 	if te := extractHeader(headers, "Transfer-Encoding"); strings.Contains(strings.ToLower(te), "chunked") {
 		if dechunked, _, _, _, _, err := proxy.ReadChunkedBody(bufio.NewReader(bytes.NewReader(body)), nil); err == nil {
-			body = dechunked
+			return dechunked
 		}
 	}
+	return body
+}
+
+// decompressForDisplay transfer-decodes (de-chunks) then content-decodes body per the
+// headers, for agent-facing display. Returns (decoded data, undecodable), where
+// undecodable marks a supported Content-Encoding that could not be decoded and the
+// data is then the de-chunked body as stored. Unknown encodings return (data, false).
+func decompressForDisplay(body []byte, headers string) (out []byte, undecodable bool) {
+	body = dechunkBody(body, headers)
 
 	encoding := extractHeader(headers, "Content-Encoding")
 	if encoding == "" || len(body) == 0 {
@@ -344,24 +351,88 @@ func transferDecodedSize(body []byte, headers string) int {
 	return len(body)
 }
 
+// previewDecoded renders already-decoded body bytes as previewBody does. consumed
+// is the number of decoded bytes the preview covers (0 for a placeholder), for
+// resuming an in-progress read.
+func previewDecoded(decoded []byte, maxLen int, headers string) (preview string, consumed int) {
+	if len(decoded) == 0 {
+		return "", 0
+	}
+	if !utf8.Valid(decoded) || hasBinarySignature(decoded) || isBinaryContentType(extractHeader(headers, "Content-Type")) {
+		return "<BINARY:" + strconv.Itoa(len(decoded)) + " Bytes>", 0
+	}
+	preview = util.TruncateString(string(decoded), maxLen)
+	consumed = len(preview)
+	if consumed != len(decoded) {
+		consumed -= len("...") // the ellipsis is not body bytes
+	}
+	return preview, consumed
+}
+
 // previewBody de-chunks and decompresses body per headers, then returns an agent-facing
-// preview.
-// Returns a hint naming the encoding when a supported Content-Encoding could not be decoded,
-// "<BINARY:N Bytes>" for non-UTF-8 / binary content, otherwise a UTF-8 safe preview truncated
-// at maxLen runes.
+// preview: "<COMPRESSED-UNDECODABLE: ...>" naming the encoding when a supported
+// Content-Encoding could not be decoded (truncated, over the decode cap, or corrupt),
+// else the previewDecoded form.
 func previewBody(body []byte, maxLen int, headers string) string {
 	decoded, undecodable := decompressForDisplay(body, headers)
 	if undecodable {
-		return fmt.Sprintf("<COMPRESSED-UNDECODABLE: %s body, %d bytes (likely truncated at max_body_bytes)>",
-			extractHeader(headers, "Content-Encoding"), len(decoded))
+		return compressedUndecodable(extractHeader(headers, "Content-Encoding"), len(decoded))
 	}
-	if len(decoded) == 0 {
-		return ""
+	preview, _ := previewDecoded(decoded, maxLen, headers)
+	return preview
+}
+
+// compressedUndecodable renders the placeholder for a supported Content-Encoding
+// that could not be decoded, naming n bytes of stored (compressed) body.
+func compressedUndecodable(encoding string, n int) string {
+	return fmt.Sprintf("<COMPRESSED-UNDECODABLE: %s body, %d bytes (truncated at max_body_bytes, over the decode cap, or corrupt)>", encoding, n)
+}
+
+// decodeForRead decodes a body for flow_get. An in-progress compressed body yields
+// the decoded prefix so far with partial=true instead of undecodable until the
+// stream completes. maxDecoded caps that prefix.
+func decodeForRead(body []byte, headers string, inProgress bool, maxDecoded int) (decoded []byte, undecodable, partial bool) {
+	if !inProgress {
+		decoded, undecodable = decompressForDisplay(body, headers)
+		return decoded, undecodable, false
 	}
-	if !utf8.Valid(decoded) || hasBinarySignature(decoded) || isBinaryContentType(extractHeader(headers, "Content-Type")) {
-		return "<BINARY:" + strconv.Itoa(len(decoded)) + " Bytes>"
+	dechunked := dechunkBody(body, headers)
+	normalized, supported := proxy.NormalizeEncoding(extractHeader(headers, "Content-Encoding"))
+	if !supported {
+		return dechunked, false, false
 	}
-	return util.TruncateString(string(decoded), maxLen)
+	prefix, ok := proxy.DecompressPrefix(dechunked, normalized, maxDecoded)
+	if !ok {
+		return dechunked, true, false
+	}
+	return prefix, false, true
+}
+
+// windowDecoded returns decoded[from:] as an offset window: UTF-8 text when the
+// content is textual, else base64 with encoded=true. next is the byte offset after
+// the window, trimmed to a rune boundary for text so the next read starts on one.
+func windowDecoded(decoded []byte, from, maxBytes int, headers string) (body string, next int, encoded bool) {
+	from = min(from, len(decoded))
+	end := min(from+maxBytes, len(decoded))
+	window := decoded[from:end]
+	if len(window) == 0 {
+		return "", end, false
+	}
+	if !isBinaryContentType(extractHeader(headers, "Content-Type")) {
+		// trim a trailing incomplete rune so text stays valid and next resumes on a
+		// boundary; an all-invalid window cannot trim to text, so it falls to base64
+		for cut := 0; cut < utf8.UTFMax && cut < len(window); cut++ {
+			trimmed := window[:len(window)-cut]
+			if !utf8.Valid(trimmed) {
+				continue
+			}
+			if hasBinarySignature(trimmed) {
+				break
+			}
+			return string(trimmed), from + len(trimmed), false
+		}
+	}
+	return base64.StdEncoding.EncodeToString(window), end, true
 }
 
 // compressBody compresses body based on Content-Encoding value.

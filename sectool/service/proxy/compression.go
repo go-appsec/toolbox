@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"fmt"
 	"io"
 	"strings"
 
@@ -52,10 +53,16 @@ func NormalizeEncoding(encoding string) (string, bool) {
 	}
 }
 
-// Decompress decompresses data based on Content-Encoding.
+// MaxDecompressBytes caps the decoded output of Decompress, since a small compressed
+// body can expand enormously. Over the cap Decompress reports failure instead of a
+// truncated body, so body rules skip and display falls back to the raw bytes.
+const MaxDecompressBytes = 64 << 20
+
+// Decompress decompresses data based on Content-Encoding, decoding at most
+// MaxDecompressBytes.
 // Returns (decompressed data, wasCompressed).
-// If wasCompressed is true but returned data is nil, decompression failed.
-// Unknown encodings return (original data, false).
+// If wasCompressed is true but returned data is nil, decompression failed or
+// exceeded the cap. Unknown encodings return (original data, false).
 //
 // Handles:
 // - Case variations: "GZIP", "Gzip" normalized to "gzip"
@@ -66,6 +73,23 @@ func NormalizeEncoding(encoding string) (string, bool) {
 // - zstd: Zstandard decompression
 // - Multiple encodings (e.g., "gzip, br"): skipped (can't partially decode)
 func Decompress(data []byte, encoding string) ([]byte, bool) {
+	return decompress(data, encoding, MaxDecompressBytes)
+}
+
+// readDecoded reads r to EOF, failing when the output exceeds maxBytes.
+func readDecoded(r io.Reader, maxBytes int) ([]byte, error) {
+	out, err := io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > maxBytes {
+		return nil, fmt.Errorf("decoded body exceeds %d bytes", maxBytes)
+	}
+	return out, nil
+}
+
+// decompress is Decompress with an explicit decoded-output cap.
+func decompress(data []byte, encoding string, maxBytes int) ([]byte, bool) {
 	normalized, supported := NormalizeEncoding(encoding)
 	if !supported {
 		return data, false // unknown or multiple encodings
@@ -78,7 +102,7 @@ func Decompress(data []byte, encoding string) ([]byte, bool) {
 			return nil, true // compressed but failed
 		}
 		defer func() { _ = gr.Close() }()
-		decompressed, err := io.ReadAll(gr)
+		decompressed, err := readDecoded(gr, maxBytes)
 		if err != nil {
 			return nil, true // compressed but failed
 		}
@@ -86,18 +110,18 @@ func Decompress(data []byte, encoding string) ([]byte, bool) {
 
 	case encodingDeflate:
 		// deflate can be raw DEFLATE or zlib-wrapped - try raw first
-		decompressed, err := decompressRawDeflate(data)
+		decompressed, err := decompressRawDeflate(data, maxBytes)
 		if err == nil {
 			return decompressed, true
 		}
-		decompressed, err = decompressZlib(data)
+		decompressed, err = decompressZlib(data, maxBytes)
 		if err == nil {
 			return decompressed, true
 		}
 		return nil, true // compressed but failed
 
 	case encodingBrotli:
-		decompressed, err := io.ReadAll(brotli.NewReader(bytes.NewReader(data)))
+		decompressed, err := readDecoded(brotli.NewReader(bytes.NewReader(data)), maxBytes)
 		if err != nil {
 			return nil, true // compressed but failed
 		}
@@ -109,7 +133,7 @@ func Decompress(data []byte, encoding string) ([]byte, bool) {
 			return nil, true // compressed but failed
 		}
 		defer decoder.Close()
-		decompressed, err := io.ReadAll(decoder)
+		decompressed, err := readDecoded(decoder, maxBytes)
 		if err != nil {
 			return nil, true // compressed but failed
 		}
@@ -120,21 +144,80 @@ func Decompress(data []byte, encoding string) ([]byte, bool) {
 	}
 }
 
-// decompressRawDeflate attempts raw DEFLATE decompression.
-func decompressRawDeflate(data []byte) ([]byte, error) {
+// decompressRawDeflate attempts raw DEFLATE decompression, bounded to maxBytes.
+func decompressRawDeflate(data []byte, maxBytes int) ([]byte, error) {
 	fr := flate.NewReader(bytes.NewReader(data))
 	defer func() { _ = fr.Close() }()
-	return io.ReadAll(fr)
+	return readDecoded(fr, maxBytes)
 }
 
-// decompressZlib attempts zlib-wrapped DEFLATE decompression.
-func decompressZlib(data []byte) ([]byte, error) {
+// decompressZlib attempts zlib-wrapped DEFLATE decompression, bounded to maxBytes.
+func decompressZlib(data []byte, maxBytes int) ([]byte, error) {
 	zr, err := zlib.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = zr.Close() }()
-	return io.ReadAll(zr)
+	return readDecoded(zr, maxBytes)
+}
+
+// DecompressPrefix decodes up to maxBytes (0 = unlimited) of the decodable prefix
+// of a possibly truncated compressed body, for display while a response is still
+// streaming. ok is false for an unsupported encoding or when nothing decodes yet,
+// such as an incomplete gzip header.
+func DecompressPrefix(data []byte, encoding string, maxBytes int) (out []byte, ok bool) {
+	normalized, supported := NormalizeEncoding(encoding)
+	if !supported {
+		return nil, false
+	}
+
+	var r io.Reader
+	var closeFn func()
+	switch normalized {
+	case encodingGzip:
+		gr, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return nil, false
+		}
+		r, closeFn = gr, func() { _ = gr.Close() }
+	case encodingDeflate:
+		r = newDeflatePrefixReader(data)
+	case encodingBrotli:
+		r = brotli.NewReader(bytes.NewReader(data))
+	case encodingZstd:
+		decoder, err := zstd.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return nil, false
+		}
+		r, closeFn = decoder, decoder.Close
+	case encodingIdentity:
+		r = bytes.NewReader(data)
+	default:
+		return nil, false
+	}
+	if closeFn != nil {
+		defer closeFn()
+	}
+
+	// bounded copy: a small compressed body can expand far past its stored size
+	src := r
+	if maxBytes > 0 {
+		src = io.LimitReader(r, int64(maxBytes))
+	}
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, src) // the truncation error follows the bytes decoded so far
+	return buf.Bytes(), true
+}
+
+// newDeflatePrefixReader picks the zlib or raw DEFLATE reader by the zlib header.
+func newDeflatePrefixReader(data []byte) io.Reader {
+	// zlib header: CM=8 and CMF/FLG a multiple of 31
+	if len(data) >= 2 && data[0]&0x0f == 8 && (uint16(data[0])<<8|uint16(data[1]))%31 == 0 {
+		if zr, err := zlib.NewReader(bytes.NewReader(data)); err == nil {
+			return zr
+		}
+	}
+	return flate.NewReader(bytes.NewReader(data))
 }
 
 // Compress compresses data with the specified encoding.

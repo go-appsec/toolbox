@@ -382,8 +382,11 @@ type SidecarSendParams struct {
 	FollowRedirects bool            `json:"follow_redirects,omitempty"`
 	Force           bool            `json:"force,omitempty"`
 	// WaitForResponse defaults to true when nil.
-	WaitForResponse *bool  `json:"wait_for_response,omitempty"`
-	StreamStrategy  string `json:"stream_strategy,omitempty"`
+	WaitForResponse *bool `json:"wait_for_response,omitempty"`
+	// Hold returns at the response head and leaves the stream open: the adapter pushes
+	// the flow without completed_at and completes it via push_flow re-target at teardown.
+	Hold           bool   `json:"hold,omitempty"`
+	StreamStrategy string `json:"stream_strategy,omitempty"`
 }
 
 // SidecarSendResult reports the outcome of a replay/origination.

@@ -5,6 +5,8 @@ import (
 	"os"
 
 	"golang.org/x/term"
+
+	"github.com/jedib0t/go-pretty/v6/text"
 )
 
 type ColorMode int
@@ -29,6 +31,10 @@ func init() {
 	} else if os.Getenv("FORCE_COLOR") != "" {
 		colorMode = ColorAlways
 	}
+
+	// go-pretty also sniffs NO_COLOR/TERM and silently drops codes; force its
+	// colorizer on so Output.ColorMode is the single gate for emitting color.
+	text.EnableColors()
 
 	Output = &OutputConfig{
 		Writer:    os.Stdout,

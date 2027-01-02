@@ -60,10 +60,10 @@ func TestStreamAnnotations(t *testing.T) {
 		bodyComplete bool
 		wantReason   any
 	}{
-		{"client_disconnect", io.EOF, fakeNetError{timeout: true}, false, reasonClientDisconnect},
+		{"client_disconnect", io.EOF, fakeNetError{timeout: true}, false, ReasonClientDisconnect},
 		{"complete", nil, nil, true, nil},
-		{"stream_idle", nil, fakeNetError{timeout: true}, false, reasonStreamIdle},
-		{"upstream_error", nil, io.ErrUnexpectedEOF, false, reasonUpstreamError},
+		{"stream_idle", nil, fakeNetError{timeout: true}, false, ReasonStreamIdle},
+		{"upstream_error", nil, io.ErrUnexpectedEOF, false, ReasonUpstreamError},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1110,7 +1110,7 @@ func TestHandleExchange(t *testing.T) {
 		entry := firstEntry(t, h.history)
 		require.NotNil(t, entry.Response) // head kept despite the body failure
 		assert.Contains(t, string(entry.Response.Body), partial)
-		assert.Equal(t, reasonUpstreamError, entry.Annotations[annStreamReason])
+		assert.Equal(t, ReasonUpstreamError, entry.Annotations[annStreamReason])
 		assert.Equal(t, true, entry.Annotations[annStreamTruncated])
 	})
 }
@@ -1380,7 +1380,7 @@ func TestHTTP1Streaming(t *testing.T) {
 						return false
 					}
 					ann := flows[0].Annotations
-					return ann[annStreamReason] == reasonUpstreamError && ann[annStreamTruncated] == true
+					return ann[annStreamReason] == ReasonUpstreamError && ann[annStreamTruncated] == true
 				}, 2*time.Second, 10*time.Millisecond)
 			})
 		}

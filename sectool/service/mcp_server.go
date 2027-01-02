@@ -276,6 +276,7 @@ func (m *mcpServer) addProxyTools() {
 func (m *mcpServer) addReplayTools() {
 	m.server.AddTool(m.replaySendTool(), m.requireWorkflow(m.handleReplaySend))
 	m.server.AddTool(m.requestSendTool(), m.requireWorkflow(m.handleRequestSend))
+	m.server.AddTool(m.streamCloseTool(), m.requireWorkflow(m.handleStreamClose))
 }
 
 func (m *mcpServer) addOastTools() {
@@ -573,6 +574,7 @@ func (m *mcpServer) resolveFlow(ctx context.Context, flowID string) (*resolvedFl
 			Duration:        entry.Duration(),
 			Annotations:     entry.Annotations,
 			InvokedBy:       entry.InvokedBy,
+			InProgress:      entry.CompletedAt.IsZero(),
 		}, nil
 	}
 	if entry, err := m.service.httpBackend.GetProxyEntry(ctx, flowID); err == nil && entry != nil {

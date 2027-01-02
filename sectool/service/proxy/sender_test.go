@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -611,6 +613,222 @@ func TestSender_Send_H2(t *testing.T) {
 	})
 }
 
+// newStreamServer returns an upstream that sends one chunked event immediately and a
+// second once release closes, with the handler ending when the client disconnects.
+func newStreamServer(t *testing.T, h2 bool) (*httptest.Server, chan struct{}) {
+	t.Helper()
+
+	release := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: one\n\n"))
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+			_, _ = w.Write([]byte("data: two\n\n"))
+		case <-r.Context().Done():
+		}
+	})
+	var server *httptest.Server
+	if h2 {
+		server = newH2TestServer(t, handler)
+	} else {
+		server = httptest.NewServer(handler)
+	}
+	t.Cleanup(server.Close)
+	return server, release
+}
+
+func TestSender_SendStream(t *testing.T) {
+	t.Parallel()
+
+	streamOptions := func(t *testing.T, server *httptest.Server, h2 bool) SendOptions {
+		t.Helper()
+		serverURL, err := url.Parse(server.URL)
+		require.NoError(t, err)
+		port, _ := strconv.Atoi(serverURL.Port())
+		opts := SendOptions{
+			RawRequest: []byte("GET /events HTTP/1.1\r\nHost: " + serverURL.Host + "\r\nAccept: text/event-stream\r\n\r\n"),
+			Target:     types.Target{Hostname: serverURL.Hostname(), Port: port, UsesHTTPS: h2},
+		}
+		if h2 {
+			opts.Protocol = types.ProtocolH2
+			opts.Force = true
+		}
+		return opts
+	}
+
+	t.Run("h1_units", func(t *testing.T) {
+		server, release := newStreamServer(t, false)
+		close(release)
+
+		var head *types.RawHTTP1Response
+		var units []byte
+		err := (&Sender{}).SendStream(t.Context(), streamOptions(t, server, false), StreamHooks{
+			OnHead: func(resp *types.RawHTTP1Response) { head = resp },
+			OnUnit: func(decoded, _ []byte) error {
+				units = append(units, decoded...)
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, head)
+		assert.Equal(t, 200, head.StatusCode)
+		assert.Equal(t, "text/event-stream", head.GetHeader("Content-Type"))
+		assert.Equal(t, "data: one\n\ndata: two\n\n", string(units))
+	})
+
+	t.Run("h2_units", func(t *testing.T) {
+		server, release := newStreamServer(t, true)
+		close(release)
+
+		var headStatus int
+		var units []byte
+		err := (&Sender{}).SendStream(t.Context(), streamOptions(t, server, true), StreamHooks{
+			OnHead: func(resp *types.RawHTTP1Response) { headStatus = resp.StatusCode },
+			OnUnit: func(decoded, _ []byte) error {
+				units = append(units, decoded...)
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 200, headStatus)
+		assert.Equal(t, "data: one\n\ndata: two\n\n", string(units))
+	})
+
+	t.Run("h2_writes_outlive_write_timeout", func(t *testing.T) {
+		// the server outpaces the initial window only after the write deadline
+		// passed, so the WINDOW_UPDATE must still go out
+		server := newH2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("data: first\n\n"))
+			w.(http.Flusher).Flush()
+			select {
+			case <-time.After(400 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			chunk := bytes.Repeat([]byte("x"), 32*1024)
+			for range 6 {
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+				w.(http.Flusher).Flush()
+			}
+		}))
+
+		s := &Sender{Timeouts: TimeoutConfig{ReadTimeout: 5 * time.Second, WriteTimeout: 100 * time.Millisecond}}
+		var got int
+		err := s.SendStream(t.Context(), streamOptions(t, server, true), StreamHooks{
+			OnUnit: func(decoded, _ []byte) error {
+				got += len(decoded)
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		assert.Greater(t, got, 65535, "data past the initial window needs a WINDOW_UPDATE after the write deadline")
+	})
+
+	t.Run("head_without_body", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(server.Close)
+
+		var headStatus int
+		var units int
+		err := (&Sender{}).SendStream(t.Context(), streamOptions(t, server, false), StreamHooks{
+			OnHead: func(resp *types.RawHTTP1Response) { headStatus = resp.StatusCode },
+			OnUnit: func(decoded, _ []byte) error {
+				units++
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 204, headStatus)
+		assert.Zero(t, units)
+	})
+
+	t.Run("unit_hook_abort", func(t *testing.T) {
+		server, _ := newStreamServer(t, false)
+		abort := errors.New("abort")
+		err := (&Sender{}).SendStream(t.Context(), streamOptions(t, server, false), StreamHooks{
+			OnUnit: func(decoded, _ []byte) error { return abort },
+		})
+		require.ErrorIs(t, err, abort)
+	})
+
+	t.Run("cancel_closes", func(t *testing.T) {
+		server, _ := newStreamServer(t, false)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		first := make(chan struct{}, 1)
+		done := make(chan error, 1)
+		go func() {
+			done <- (&Sender{}).SendStream(ctx, streamOptions(t, server, false), StreamHooks{
+				OnUnit: func(decoded, _ []byte) error {
+					select {
+					case first <- struct{}{}:
+					default:
+					}
+					return nil
+				},
+			})
+		}()
+
+		select {
+		case <-first:
+		case <-time.After(2 * time.Second):
+			t.Fatal("no body unit received")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			require.Error(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("SendStream did not return after cancel")
+		}
+	})
+
+	t.Run("idle_timeout", func(t *testing.T) {
+		server, _ := newStreamServer(t, false)
+		sender := &Sender{Timeouts: TimeoutConfig{ReadTimeout: 200 * time.Millisecond}}
+		var units int
+		err := sender.SendStream(t.Context(), streamOptions(t, server, false), StreamHooks{
+			OnUnit: func(decoded, _ []byte) error {
+				units++
+				return nil
+			},
+		})
+		require.Error(t, err)
+		assert.True(t, isTimeoutError(err), "want a timeout error, got %v", err)
+		assert.Equal(t, 1, units)
+	})
+
+	t.Run("connect_refused", func(t *testing.T) {
+		var headCalled bool
+		err := (&Sender{}).SendStream(t.Context(), SendOptions{
+			RawRequest: []byte("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+			Target:     types.Target{Hostname: "localhost", Port: 1},
+			Force:      true,
+		}, StreamHooks{OnHead: func(*types.RawHTTP1Response) { headCalled = true }})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "connect")
+		assert.False(t, headCalled)
+	})
+
+	t.Run("h2_requires_tls", func(t *testing.T) {
+		// rejected before dialing, so the error is the TLS one rather than a connect failure
+		err := (&Sender{}).SendStream(t.Context(), SendOptions{
+			RawRequest: []byte("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+			Target:     types.Target{Hostname: "localhost", Port: 1},
+			Protocol:   types.ProtocolH2,
+			Force:      true,
+		}, StreamHooks{})
+		require.ErrorIs(t, err, errH2RequiresTLS)
+	})
+}
+
 func TestSender_SendWithRedirects(t *testing.T) {
 	t.Parallel()
 
@@ -1151,7 +1369,7 @@ func TestReadH2Response(t *testing.T) {
 		}
 
 		s := &Sender{}
-		resp, err := s.readH2Response(discardFramer(), newTestH2Conn(t), 1, frames)
+		resp, err := s.readH2Response(discardFramer(), newTestH2Conn(t), 1, frames, StreamHooks{})
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		assert.Equal(t, 200, resp.StatusCode)
@@ -1163,9 +1381,39 @@ func TestReadH2Response(t *testing.T) {
 		frames := []http2.Frame{buildHeadersFrame(t, 3, []byte{0x40, 0x05}, true)}
 
 		s := &Sender{}
-		resp, err := s.readH2Response(discardFramer(), newTestH2Conn(t), 1, frames)
+		resp, err := s.readH2Response(discardFramer(), newTestH2Conn(t), 1, frames, StreamHooks{})
 		require.Error(t, err)
 		assert.Nil(t, resp)
+	})
+
+	t.Run("interim_1xx_skipped", func(t *testing.T) {
+		enc := newTestH2Conn(t)
+		interim, err := enc.encodeHeaders(map[string]string{":status": "103"},
+			types.Headers{{Name: "link", Value: "</style.css>; rel=preload"}})
+		require.NoError(t, err)
+		final, err := enc.encodeHeaders(map[string]string{":status": "200"},
+			types.Headers{{Name: "content-type", Value: "text/event-stream"}})
+		require.NoError(t, err)
+
+		frames := []http2.Frame{
+			buildHeadersFrame(t, 1, interim, false),
+			buildHeadersFrame(t, 1, final, false),
+		}
+
+		var headStatus int
+		var headType string
+		resp, err := (&Sender{}).readH2Response(discardFramer(), newTestH2Conn(t), 1, frames, StreamHooks{
+			OnHead: func(r *types.RawHTTP1Response) {
+				headStatus = r.StatusCode
+				headType = r.GetHeader("content-type")
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, 200, resp.StatusCode)
+		assert.Equal(t, 200, headStatus)
+		assert.Equal(t, "text/event-stream", headType)
+		assert.Empty(t, resp.GetHeader("link"))
 	})
 
 	t.Run("padding_counts_full_payload", func(t *testing.T) {
@@ -1188,7 +1436,7 @@ func TestReadH2Response(t *testing.T) {
 
 		dec := newTestH2Conn(t)
 		s := &Sender{}
-		resp, err := s.readH2Response(discardFramer(), dec, 1, frames)
+		resp, err := s.readH2Response(discardFramer(), dec, 1, frames, StreamHooks{})
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		assert.Equal(t, body, resp.Body)

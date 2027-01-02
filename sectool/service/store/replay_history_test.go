@@ -281,6 +281,42 @@ func TestReplayHistoryComplete(t *testing.T) {
 	})
 }
 
+func TestReplayHistoryFinish(t *testing.T) {
+	t.Parallel()
+
+	newStore := func(t *testing.T) *ReplayHistoryStore {
+		t.Helper()
+		storage := NewMemStorage()
+		t.Cleanup(func() { _ = storage.Close() })
+		return NewReplayHistoryStore(storage)
+	}
+
+	t.Run("keeps_response", func(t *testing.T) {
+		store := newStore(t)
+		created := time.Now().Add(-time.Second)
+		store.Store(&ReplayHistoryEntry{
+			ReplayHistoryMeta: ReplayHistoryMeta{FlowID: "f1", Method: "GET", RespStatus: 200, CreatedAt: created},
+			ReplayHistoryPayload: ReplayHistoryPayload{
+				RespHeaders: []byte("HTTP/1.1 200 OK\r\n\r\n"),
+				RespBody:    []byte("data: one\n\n"),
+			},
+		})
+
+		require.True(t, store.Finish("f1", created.Add(time.Second), map[string]any{"stream_reason": "closed"}))
+
+		got, ok := store.Get("f1")
+		require.True(t, ok)
+		assert.Equal(t, 200, got.RespStatus)
+		assert.Equal(t, "data: one\n\n", string(got.RespBody))
+		assert.Equal(t, time.Second, got.Duration())
+		assert.Equal(t, "closed", got.Annotations["stream_reason"])
+	})
+
+	t.Run("unknown_flow", func(t *testing.T) {
+		assert.False(t, newStore(t).Finish("missing", time.Now(), nil))
+	})
+}
+
 func TestReplayHistorySetInvokedBy(t *testing.T) {
 	t.Parallel()
 

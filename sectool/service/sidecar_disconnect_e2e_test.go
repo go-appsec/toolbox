@@ -51,6 +51,40 @@ func TestSidecarDisconnectFinalizeE2E(t *testing.T) {
 		assert.Equal(t, true, flow.Annotations[scsidecar.AnnotationDisconnected])
 	})
 
+	t.Run("held_flow_finalized_with_body_kept", func(t *testing.T) {
+		conn, derr := sidecar.Dial(t.Context(), socket, sidecar.Registration{
+			Name:            adapterName,
+			InstanceID:      uuid.NewString(),
+			ProtocolVersion: wire.ProtocolVersion{Major: wire.VersionMajor, Minor: wire.VersionMinor},
+		})
+		require.NoError(t, derr)
+
+		// held shape: a response head and body, no completed_at
+		flowID, _, perr := conn.PushFlow(t.Context(), wire.Flow{
+			ProtocolTag: "custom/1.req",
+			Request:     &wire.FlowMessage{Method: "GET", Path: "/held", Headers: host},
+			Response: &wire.FlowMessage{
+				StatusCode: 200,
+				Headers:    []wire.Header{{Name: "Content-Type", Value: "text/event-stream"}},
+				Body:       []byte("data: one\n\n"),
+			},
+		})
+		require.NoError(t, perr)
+		require.NoError(t, conn.Close())
+
+		require.Eventually(t, func() bool {
+			flow, ok := backend.server.History().Get(flowID)
+			return ok && !flow.CompletedAt.IsZero()
+		}, 2*time.Second, 10*time.Millisecond)
+
+		flow, ok := backend.server.History().Get(flowID)
+		require.True(t, ok)
+		require.NotNil(t, flow.Response)
+		assert.Equal(t, 200, flow.Response.StatusCode)
+		assert.Equal(t, "data: one\n\n", string(flow.Response.Body))
+		assert.Equal(t, true, flow.Annotations[scsidecar.AnnotationDisconnected])
+	})
+
 	t.Run("resume_keeps_open_flow_for_reclaim", func(t *testing.T) {
 		instanceID := uuid.NewString()
 		reg := sidecar.Registration{

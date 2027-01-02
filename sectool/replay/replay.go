@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-appsec/toolbox/sectool/bundle"
 	"github.com/go-appsec/toolbox/sectool/cliutil"
@@ -90,14 +92,14 @@ func send(mcpURL string, flow, bundleArg, file, body string, opts mcpclient.Repl
 		if err := rejectModificationFlags(opts); err != nil {
 			return err
 		}
-		return sendFromBundle(mcpURL, bundleArg, bodyOverride, hasBodyOverride, opts.FollowRedirects, opts.Force)
+		return sendFromBundle(mcpURL, bundleArg, bodyOverride, hasBodyOverride, opts)
 	}
 
 	if file != "" {
 		if err := rejectModificationFlags(opts); err != nil {
 			return err
 		}
-		return sendFromFile(mcpURL, file, bodyOverride, hasBodyOverride, opts.FollowRedirects, opts.Force)
+		return sendFromFile(mcpURL, file, bodyOverride, hasBodyOverride, opts)
 	}
 
 	ctx := context.Background()
@@ -118,24 +120,11 @@ func send(mcpURL string, flow, bundleArg, file, body string, opts mcpclient.Repl
 		return fmt.Errorf("replay send failed: %w", err)
 	}
 
-	fmt.Printf("%s\n\n", cliutil.Bold("Replay Result"))
-	fmt.Printf("Flow ID: %s\n", cliutil.ID(resp.FlowID))
-	fmt.Printf("Duration: %s\n\n", resp.Duration)
-
-	fmt.Printf("%s\n\n", cliutil.Bold("Response"))
-	fmt.Printf("Status: %s %s\n", cliutil.FormatStatus(resp.Status), resp.StatusLine)
-	fmt.Printf("Size: %d bytes\n\n", resp.RespSize)
-	if resp.RespHeaders != "" {
-		fmt.Printf("Headers:\n%s\n", resp.RespHeaders)
-	}
-	if resp.RespPreview != "" {
-		fmt.Printf("Body Preview:\n%s\n", resp.RespPreview)
-	}
-
+	printReplayResult(resp)
 	return nil
 }
 
-func get(mcpURL string, flowID string) error {
+func get(mcpURL string, flowID string, offset int) error {
 	ctx := context.Background()
 
 	client, err := mcpclient.Connect(ctx, mcpURL)
@@ -144,28 +133,86 @@ func get(mcpURL string, flowID string) error {
 	}
 	defer func() { _ = client.Close() }()
 
-	resp, err := client.FlowGet(ctx, flowID, mcpclient.FlowGetOpts{
-		Scope: "response_headers,response_body",
-	})
+	opts := mcpclient.FlowGetOpts{Scope: "response_headers,response_body"}
+	if offset >= 0 {
+		// tail reads skip the head, which does not change between polls
+		opts.Scope = "response_body"
+		opts.RespOffset = &offset
+	}
+	resp, err := client.FlowGet(ctx, flowID, opts)
 	if err != nil {
 		return fmt.Errorf("replay get failed: %w", err)
 	}
 
-	fmt.Printf("%s\n\n", cliutil.Bold("Replay Details"))
-	fmt.Printf("Flow ID: %s\n", cliutil.ID(resp.FlowID))
-	if resp.Duration != "" {
-		fmt.Printf("Duration: %s\n", resp.Duration)
+	if offset < 0 {
+		fmt.Printf("%s\n\n", cliutil.Bold("Replay Details"))
+		fmt.Printf("Flow ID: %s\n", cliutil.ID(resp.FlowID))
+		if resp.Duration != "" {
+			fmt.Printf("Duration: %s\n", resp.Duration)
+		}
+		fmt.Printf("Status: %s %s\n", cliutil.FormatStatus(resp.Status), resp.StatusLine)
+		fmt.Printf("Size: %d bytes\n\n", resp.RespSize)
+		if resp.RespHeaders != "" {
+			fmt.Printf("Headers:\n%s\n", resp.RespHeaders)
+		}
 	}
-	fmt.Printf("Status: %s %s\n", cliutil.FormatStatus(resp.Status), resp.StatusLine)
-	fmt.Printf("Size: %d bytes\n\n", resp.RespSize)
-	if resp.RespHeaders != "" {
-		fmt.Printf("Headers:\n%s\n", resp.RespHeaders)
+	if resp.Note != "" {
+		fmt.Printf("%s\n", cliutil.Muted("Note: "+resp.Note))
 	}
 
+	if resp.InProgress {
+		next := 0
+		if resp.RespBodyNext != nil {
+			next = *resp.RespBodyNext
+		}
+		fmt.Printf("%s\n", cliutil.Muted(fmt.Sprintf("Stream still open; rerun with --offset %d for more data, 'sectool replay close %s' to close", next, resp.FlowID)))
+	}
+	if resp.RespBodyPartial {
+		fmt.Printf("%s\n", cliutil.Muted("Compressed stream: body decoded so far, the tail may be incomplete"))
+	}
+	if reason, ok := resp.Annotations["stream_reason"].(string); ok && reason != "" {
+		fmt.Printf("%s\n", cliutil.Muted("Stream ended: "+reason))
+	}
 	if resp.RespBody != "" {
-		fmt.Printf("Body:\n%s\n", resp.RespBody)
+		if offset < 0 {
+			fmt.Printf("Body:\n%s\n", resp.RespBody)
+		} else {
+			body := resp.RespBody
+			if resp.RespBodyB64 {
+				body = decodeBodyWindow(body)
+			}
+			fmt.Printf("Body (from byte %d):\n%s\n", offset, body)
+		}
 	}
 
+	return nil
+}
+
+// decodeBodyWindow renders a base64 offset window: UTF-8 text as is, else a size placeholder.
+func decodeBodyWindow(encoded string) string {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return encoded
+	}
+	if !utf8.Valid(raw) {
+		return fmt.Sprintf("<BINARY:%d Bytes>", len(raw))
+	}
+	return string(raw)
+}
+
+func closeStream(mcpURL string, flowID string) error {
+	ctx := context.Background()
+
+	client, err := mcpclient.Connect(ctx, mcpURL)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = client.Close() }()
+
+	if err := client.StreamClose(ctx, flowID); err != nil {
+		return fmt.Errorf("replay close failed: %w", err)
+	}
+	fmt.Printf("Closed stream %s\n", cliutil.ID(flowID))
 	return nil
 }
 
@@ -242,9 +289,7 @@ func create(urlArg, method string, headers []string, bodyPath string) error {
 	return nil
 }
 
-func sendFromBundle(mcpURL string, bundleArg string,
-	bodyOverride []byte, hasBodyOverride bool,
-	followRedirects, force bool) error {
+func sendFromBundle(mcpURL string, bundleArg string, bodyOverride []byte, hasBodyOverride bool, opts mcpclient.ReplaySendOpts) error {
 	bundlePath, err := bundle.ResolvePath(bundleArg)
 	if err != nil {
 		return err
@@ -277,8 +322,9 @@ func sendFromBundle(mcpURL string, bundleArg string,
 		Method:          meta.Method,
 		Headers:         headers,
 		Body:            string(body),
-		FollowRedirects: followRedirects,
-		Force:           force,
+		FollowRedirects: opts.FollowRedirects,
+		Force:           opts.Force,
+		Hold:            opts.Hold,
 	})
 	if err != nil {
 		return fmt.Errorf("request send: %w", err)
@@ -288,9 +334,7 @@ func sendFromBundle(mcpURL string, bundleArg string,
 	return nil
 }
 
-func sendFromFile(mcpURL string, file string,
-	bodyOverride []byte, hasBodyOverride bool,
-	followRedirects, force bool) error {
+func sendFromFile(mcpURL string, file string, bodyOverride []byte, hasBodyOverride bool, opts mcpclient.ReplaySendOpts) error {
 	data, err := readRequestData(file)
 	if err != nil {
 		return err
@@ -338,8 +382,9 @@ func sendFromFile(mcpURL string, file string,
 		Method:          req.Method,
 		Headers:         headers,
 		Body:            string(body),
-		FollowRedirects: followRedirects,
-		Force:           force,
+		FollowRedirects: opts.FollowRedirects,
+		Force:           opts.Force,
+		Hold:            opts.Hold,
 	})
 	if err != nil {
 		return fmt.Errorf("request send: %w", err)
@@ -440,5 +485,9 @@ func printReplayResult(resp *protocol.ReplaySendResponse) {
 	}
 	if resp.RespPreview != "" {
 		fmt.Printf("Body Preview:\n%s\n", resp.RespPreview)
+	}
+	if resp.Held {
+		fmt.Printf("Stream held open; tail with 'sectool replay get %s --offset 0' (then the printed next offset), close with 'sectool replay close %s'\n",
+			cliutil.ID(resp.FlowID), cliutil.ID(resp.FlowID))
 	}
 }

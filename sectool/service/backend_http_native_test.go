@@ -668,6 +668,84 @@ func TestNativeProxyBackend_SendRequest(t *testing.T) {
 	})
 }
 
+func TestNativeProxyBackend_SendRequestHeld(t *testing.T) {
+	t.Parallel()
+
+	t.Run("head_and_units", func(t *testing.T) {
+		testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Test", "response")
+			_, _ = w.Write([]byte("chunk-one"))
+			w.(http.Flusher).Flush()
+			_, _ = w.Write([]byte("chunk-two"))
+		}))
+		t.Cleanup(testServer.Close)
+
+		serverURL, err := url.Parse(testServer.URL)
+		require.NoError(t, err)
+
+		backend := newTestNativeBackend(t)
+		_, err = backend.AddRule(t.Context(), protocol.RuleEntry{
+			Type:    wire.RuleTypeRequestHeader,
+			Replace: "X-Rule-Added: from-rule\r\n",
+		})
+		require.NoError(t, err)
+
+		rawReq := []byte("GET /test HTTP/1.1\r\nHost: " + serverURL.Host + "\r\n\r\n")
+		var head *SendRequestResult
+		var units []byte
+		require.NoError(t, backend.SendRequestHeld(t.Context(), SendRequestInput{
+			RawRequest: rawReq,
+			Target: types.Target{
+				Hostname:  serverURL.Hostname(),
+				Port:      mustParsePort(t, serverURL.Port()),
+				UsesHTTPS: false,
+			},
+		}, SendHooks{
+			OnHead: func(h *SendRequestResult) { head = h },
+			OnUnit: func(unit []byte) error {
+				units = append(units, unit...)
+				return nil
+			},
+		}))
+
+		require.NotNil(t, head)
+		assert.Contains(t, string(head.Headers), "X-Test: response")
+		assert.True(t, bytes.HasSuffix(head.Headers, []byte("\r\n\r\n")))
+		assert.NotContains(t, string(head.Headers), "Content-Length") // chunked upstream has none
+		assert.Empty(t, head.Body)
+		assert.Contains(t, string(head.ModifiedRequest), "X-Rule-Added: from-rule")
+		assert.Equal(t, "chunk-onechunk-two", string(units))
+	})
+
+	t.Run("head_keeps_content_length", func(t *testing.T) {
+		testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "5")
+			_, _ = w.Write([]byte("hello"))
+		}))
+		t.Cleanup(testServer.Close)
+
+		serverURL, err := url.Parse(testServer.URL)
+		require.NoError(t, err)
+
+		backend := newTestNativeBackend(t)
+		var head *SendRequestResult
+		require.NoError(t, backend.SendRequestHeld(t.Context(), SendRequestInput{
+			RawRequest: []byte("GET /test HTTP/1.1\r\nHost: " + serverURL.Host + "\r\n\r\n"),
+			Target: types.Target{
+				Hostname:  serverURL.Hostname(),
+				Port:      mustParsePort(t, serverURL.Port()),
+				UsesHTTPS: false,
+			},
+		}, SendHooks{
+			OnHead: func(h *SendRequestResult) { head = h },
+			OnUnit: func([]byte) error { return nil },
+		}))
+
+		require.NotNil(t, head)
+		assert.Contains(t, string(head.Headers), "Content-Length: 5")
+	})
+}
+
 func TestNativeProxyBackend_Close(t *testing.T) {
 	t.Parallel()
 

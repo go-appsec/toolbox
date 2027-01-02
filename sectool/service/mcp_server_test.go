@@ -113,6 +113,7 @@ func TestMCP_ListTools(t *testing.T) {
 		"proxy_rule_delete",
 		"replay_send",
 		"request_send",
+		"stream_close",
 		"oast_create",
 		"oast_poll",
 		"oast_get",

@@ -88,6 +88,9 @@ type Server struct {
 	// without a change signal fall back to interval re-polling
 	flowChanges *flowNotifier
 
+	// held tracks open held streams (hold sends) for the cap and session teardown
+	held *heldStreams
+
 	// Shutdown coordination
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
@@ -150,6 +153,7 @@ func newServer(flags MCPServerFlags, storageDir string, storageProvider store.Pr
 		replayHistoryStore: store.NewReplayHistoryStore(replayStorage),
 		noteStore:          store.NewNoteStore(notesStorage),
 		flowChanges:        newFlowNotifier(),
+		held:               &heldStreams{},
 		httpBackend:        hb,
 		oastBackend:        ob,
 		crawlerBackend:     cb,
@@ -264,6 +268,9 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) shutdown(ctx context.Context) error {
+	// held streams write their final body to the replay store, so close them first
+	s.held.closeAll(ctx)
+
 	var wg sync.WaitGroup
 	closeAsync := func(name string, fn func(context.Context) error) {
 		wg.Add(1)

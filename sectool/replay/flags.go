@@ -12,7 +12,7 @@ import (
 	"github.com/go-appsec/toolbox/sectool/mcpclient"
 )
 
-var replaySubcommands = []string{"send", "get", "create", "help"}
+var replaySubcommands = []string{"send", "get", "close", "create", "help"}
 
 func Parse(args []string, mcpURL string) error {
 	if len(args) < 1 {
@@ -25,6 +25,8 @@ func Parse(args []string, mcpURL string) error {
 		return parseSend(args[1:], mcpURL)
 	case "get":
 		return parseGet(args[1:], mcpURL)
+	case "close":
+		return parseClose(args[1:], mcpURL)
 	case "create":
 		return parseCreate(args[1:])
 	case "help", "--help", "-h":
@@ -68,12 +70,21 @@ replay send [options]
     --follow-redirects             follow 3xx redirects
     --force                        send even if validation fails
     --body <path>                  body file (with --file or --bundle)
+    --hold                         return at the response head and keep the stream open
+                                   (SSE, long-poll); tail with 'replay get --offset', close with 'replay close'
 
 ---
 
-replay get <flow_id>
+replay get <flow_id> [--offset N]
 
-  Retrieve full details of a previous replay.
+  Retrieve full details of a previous replay. --offset returns only the response
+  body from that byte on (for an open --hold stream, pass the printed next offset).
+
+---
+
+replay close <flow_id>
+
+  Close a stream opened with 'replay send --hold'.
 
 ---
 
@@ -129,6 +140,7 @@ func parseSend(args []string, mcpURL string) error {
 	fs.StringArrayVar(&opts.RemoveJSON, "remove-json", nil, "remove JSON key (repeatable)")
 	fs.BoolVar(&opts.FollowRedirects, "follow-redirects", false, "follow 3xx redirects")
 	fs.BoolVar(&opts.Force, "force", false, "send request even if validation fails")
+	fs.BoolVar(&opts.Hold, "hold", false, "return at the response head and keep the stream open (tail with 'replay get --offset', close with 'replay close')")
 
 	fs.Usage = func() {
 		_, _ = fmt.Fprint(os.Stderr, `Usage: sectool replay send [options]
@@ -230,10 +242,13 @@ func parseGet(args []string, mcpURL string) error {
 	fs := pflag.NewFlagSet("replay get", pflag.ContinueOnError)
 	fs.SetInterspersed(true)
 
+	var offset int
+	fs.IntVar(&offset, "offset", -1, "response body byte offset; returns only the body from there (pass the 'next offset' of an open --hold stream)")
+
 	fs.Usage = func() {
 		_, _ = fmt.Fprint(os.Stderr, `Usage: sectool replay get <flow_id> [options]
 
-Get details of a previous replay.
+Get details of a previous replay. --offset tails an open stream ('replay send --hold').
 
 Options:
 `)
@@ -247,7 +262,31 @@ Options:
 		return errors.New("flow_id required (get from 'sectool replay send' output)")
 	}
 
-	return get(mcpURL, fs.Args()[0])
+	return get(mcpURL, fs.Args()[0], offset)
+}
+
+func parseClose(args []string, mcpURL string) error {
+	fs := pflag.NewFlagSet("replay close", pflag.ContinueOnError)
+	fs.SetInterspersed(true)
+
+	fs.Usage = func() {
+		_, _ = fmt.Fprint(os.Stderr, `Usage: sectool replay close <flow_id>
+
+Close a stream opened with 'replay send --hold'. The flow keeps the body received so far.
+
+Options:
+`)
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	} else if len(fs.Args()) < 1 {
+		fs.Usage()
+		return errors.New("flow_id required (from 'sectool replay send --hold' output)")
+	}
+
+	return closeStream(mcpURL, fs.Args()[0])
 }
 
 func parseCreate(args []string) error {

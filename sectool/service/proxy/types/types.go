@@ -450,6 +450,8 @@ type HistoryMeta struct {
 	RespLen     int           `msgpack:"rl"`
 	Timestamp   time.Time     `msgpack:"ts"`
 	Duration    time.Duration `msgpack:"d"`
+	// InProgress marks a streaming flow stored at response-head time (zero CompletedAt).
+	InProgress bool `msgpack:"ip,omitempty"`
 
 	// Annotations carries the flow's sidecar-authored metadata.
 	Annotations map[string]any `msgpack:"an,omitempty"`

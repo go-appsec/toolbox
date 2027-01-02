@@ -97,6 +97,7 @@ func (f *Flow) ExtractMeta() HistoryMeta {
 		RespLen:      f.responseBodyLen(),
 		Timestamp:    f.StartedAt,
 		Duration:     duration,
+		InProgress:   f.CompletedAt.IsZero(),
 		Annotations:  f.Annotations,
 
 		InvokedBy:         f.InvokedBy,

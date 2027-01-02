@@ -27,15 +27,19 @@ import (
 )
 
 func (m *mcpServer) replaySendTool() mcp.Tool {
-	return mcp.NewTool("replay_send",
-		mcp.WithDescription(`Replay a proxied request (flow_id from proxy_poll) with edits.
+	description := `Replay a proxied request (flow_id from proxy_poll) with edits.
 Active proxy rules (proxy_rule_add) are applied before sending.
 
 Returns: flow_id, status, headers, response_preview. Full body via flow_get.
 Replayed requests appear in proxy_poll history alongside captured traffic.
 
 Processing: remove_* is applied before set_*. Content-Length auto-updates on body changes unless explicitly set.
-Supports protocol-level tests (smuggling, CRLF injection) via force.`),
+Supports protocol-level tests (smuggling, CRLF injection) via force.`
+	if m.holdSupported() {
+		description += holdToolDoc
+	}
+	return mcp.NewTool("replay_send", append([]mcp.ToolOption{
+		mcp.WithDescription(description),
 		mcp.WithString("flow_id", mcp.Required(), mcp.Description("Flow ID to use as base request")),
 		mcp.WithString("method", mcp.Description("Override HTTP method (GET, POST, PUT, DELETE, PATCH, etc.)")),
 		mcp.WithString("body", mcp.Description("Replace entire request body")),
@@ -53,25 +57,58 @@ Supports protocol-level tests (smuggling, CRLF injection) via force.`),
 		mcp.WithBoolean("follow_redirects", mcp.Description("Follow HTTP redirects (default: false)")),
 		mcp.WithBoolean("force", mcp.Description("Skip validation for protocol-level tests (smuggling, CRLF injection)")),
 		mcp.WithString("stream_strategy", mcp.Description("For streamed flows only: 'per_chunk' (default) replays chunk-by-chunk in order; 'collapsed' merges chunks (rejected by adapters requiring ordered framing)")),
-	)
+	}, m.holdParam()...)...)
 }
 
 func (m *mcpServer) requestSendTool() mcp.Tool {
-	return mcp.NewTool("request_send",
-		mcp.WithDescription(`Send a request from scratch (no captured flow required).
+	description := `Send a request from scratch (no captured flow required).
 
 Use this when you need to send a request to a URL without first capturing it via proxy.
 Active proxy rules (proxy_rule_add) are applied before sending.
 Returns: flow_id, status, headers, response_preview. Full body via flow_get.
-Sent requests appear in proxy_poll history alongside captured traffic if additional modifications or resending needed.`),
+Sent requests appear in proxy_poll history alongside captured traffic if additional modifications or resending needed.`
+	if m.holdSupported() {
+		description += holdToolDoc
+	}
+	return mcp.NewTool("request_send", append([]mcp.ToolOption{
+		mcp.WithDescription(description),
 		mcp.WithString("url", mcp.Required(), mcp.Description("Target URL (e.g., 'https://api.example.com/users')")),
 		mcp.WithString("method", mcp.Description("HTTP method (default: GET)")),
 		withFlexKV("headers", "Request headers as an array of \"Name: Value\" strings (order preserved)."),
 		mcp.WithString("body", mcp.Description("Request body content")),
 		mcp.WithBoolean("follow_redirects", mcp.Description("Follow HTTP redirects (default: false)")),
 		mcp.WithBoolean("force", mcp.Description("Skip validation for protocol-level tests")),
-	)
+	}, m.holdParam()...)...)
 }
+
+// holdToolDoc is the tool-description hold sentence, appended only when the
+// backend can hold a response open.
+const holdToolDoc = "\nhold returns at the response head and streams the body in the background (SSE, long-poll, chunked): tail it with flow_get resp_offset, end it with stream_close."
+
+// holdSupported reports whether hold can work: only the native proxy holds
+// responses open, and sidecar adapters run only under it (Burp hosts no
+// sidecar listener).
+func (m *mcpServer) holdSupported() bool {
+	_, ok := m.service.httpBackend.(HeldSender)
+	return ok
+}
+
+// holdParam returns the hold param only when the backend supports it, so the
+// advertised schema matches the running backend.
+func (m *mcpServer) holdParam() []mcp.ToolOption {
+	if !m.holdSupported() {
+		return nil
+	}
+	return []mcp.ToolOption{mcp.WithBoolean("hold", mcp.Description(holdParamDoc))}
+}
+
+// holdParamDoc documents the hold parameter shared by replay_send and request_send.
+const holdParamDoc = "Return at the response head and keep the stream open; tail the body with flow_get resp_offset, end early with stream_close. " +
+	"Ends on idle timeout, at the hold cap, or at server shutdown. Native proxy and sidecar adapters, not Burp; cannot follow redirects."
+
+// heldAdapterHint is returned for a stream held by a sidecar adapter.
+const heldAdapterHint = "response held open by the adapter; tail with flow_get scope=response_body resp_offset=0 then resp_offset=resp_body_next for only the new bytes, until in_progress clears (check annotations.stream_reason for how it ended). " +
+	"The adapter owns the stream: stream_close does not apply, it ends on the adapter's own idle timeout or cap"
 
 // sendModifications holds all modification parameters for executeSend.
 // handleReplaySend populates this from MCP params; handleRequestSend passes a zero value.
@@ -87,6 +124,7 @@ type sendModifications struct {
 	RemoveForm      []string
 	Force           bool
 	FollowRedirects bool
+	Hold            bool // return at the response head and stream the body into history
 	UserSetHost     bool // user explicitly supplied a Host header
 }
 
@@ -94,6 +132,9 @@ func (m *mcpServer) handleReplaySend(ctx context.Context, req mcp.CallToolReques
 	flowID := req.GetString("flow_id", "")
 	if flowID == "" {
 		return errorResult("flow_id is required"), nil
+	}
+	if bad := rejectHeldRedirects(req); bad != nil {
+		return bad, nil
 	}
 
 	resolved, errResult := m.resolveFlow(ctx, flowID)
@@ -151,23 +192,37 @@ func (m *mcpServer) handleReplaySend(ctx context.Context, req mcp.CallToolReques
 		RemoveForm:      req.GetStringSlice("remove_form", nil),
 		Force:           req.GetBool("force", false),
 		FollowRedirects: req.GetBool("follow_redirects", false),
+		Hold:            req.GetBool("hold", false),
 		UserSetHost:     proxy.ContainsHeader(setHeaders, "Host"),
 	}
 
 	return m.executeSend(ctx, rawRequest, httpProtocol, mods, flowID)
 }
 
+// rejectHeldRedirects returns an error result when hold is combined with
+// follow_redirects: a held stream keeps the redirect response itself open, so the
+// caller must resend to the redirect target instead.
+func rejectHeldRedirects(req mcp.CallToolRequest) *mcp.CallToolResult {
+	if req.GetBool("hold", false) && req.GetBool("follow_redirects", false) {
+		return errorResult("hold cannot be combined with follow_redirects; resend to the redirect target to hold its response")
+	}
+	return nil
+}
+
 // replaySidecar routes a replay of a sidecar-owned flow to its owning adapter.
 // The adapter applies the mutations, re-encodes/re-wraps, and sends; sectool
-// returns the produced flow and response form to the agent.
+// returns the produced flow and response form to the agent. With hold, the adapter
+// returns at its response head and completes the flow via push_flow at teardown.
 func (m *mcpServer) replaySidecar(ctx context.Context, req mcp.CallToolRequest, adapter, flowID string) (*mcp.CallToolResult, error) {
 	wait := true
+	hold := req.GetBool("hold", false)
 	res, rpcErr := m.sidecars.SidecarSend(ctx, adapter, wire.SidecarSendParams{
 		FlowID:          flowID,
 		Destination:     req.GetString("target", ""),
 		Mutations:       buildMutations(req),
 		FollowRedirects: req.GetBool("follow_redirects", false),
 		Force:           req.GetBool("force", false),
+		Hold:            hold,
 		StreamStrategy:  req.GetString("stream_strategy", ""),
 		WaitForResponse: &wait,
 	})
@@ -177,7 +232,24 @@ func (m *mcpServer) replaySidecar(ctx context.Context, req mcp.CallToolRequest, 
 		return errorResult("sidecar replay produced no flow"), nil
 	}
 
+	// Held follows the stored outcome, so an adapter that ignores hold and returns a
+	// completed flow is not reported as still open
 	out := protocol.ReplaySendResponse{FlowID: res.NewFlowIDs[0]}
+	if hold {
+		if resolved, errResult := m.resolveFlow(ctx, out.FlowID); errResult == nil {
+			if resolved.InProgress {
+				out.Held, out.Hint = true, heldAdapterHint
+			}
+			// an adapter that pushes the head via push_flow leaves res.Response unset
+			if res.Response == nil {
+				respHeaders, respBody := splitHeadersBody(resolved.RawResponse)
+				out.Status, out.StatusLine = parseResponseStatus(respHeaders)
+				out.RespHeaders = string(respHeaders)
+				out.RespSize = transferDecodedSize(respBody, string(respHeaders))
+				out.RespPreview = previewBody(respBody, responsePreviewSize, string(respHeaders))
+			}
+		}
+	}
 	if r := res.Response; r != nil {
 		var hb strings.Builder
 		for _, h := range r.Headers {
@@ -298,6 +370,9 @@ func (m *mcpServer) handleRequestSend(ctx context.Context, req mcp.CallToolReque
 	if urlStr == "" {
 		return errorResult("url is required"), nil
 	}
+	if bad := rejectHeldRedirects(req); bad != nil {
+		return bad, nil
+	}
 
 	method := req.GetString("method", http.MethodGet)
 
@@ -344,6 +419,7 @@ func (m *mcpServer) handleRequestSend(ctx context.Context, req mcp.CallToolReque
 		Target:          parsedURL.Scheme + "://" + parsedURL.Host,
 		Force:           req.GetBool("force", false),
 		FollowRedirects: req.GetBool("follow_redirects", false),
+		Hold:            req.GetBool("hold", false),
 		UserSetHost:     proxy.ContainsHeader(headers, "Host"),
 	}
 
@@ -357,7 +433,7 @@ func (m *mcpServer) executeSend(ctx context.Context, rawRequest []byte, httpProt
 		return short, err
 	}
 	respCode, respStatusLine := parseResponseStatus(result.Headers)
-	return jsonResult(protocol.ReplaySendResponse{
+	out := protocol.ReplaySendResponse{
 		FlowID:   flowID,
 		Duration: result.Duration.String(),
 		ResponseDetails: protocol.ResponseDetails{
@@ -367,15 +443,21 @@ func (m *mcpServer) executeSend(ctx context.Context, rawRequest []byte, httpProt
 			RespSize:    transferDecodedSize(result.Body, string(result.Headers)),
 			RespPreview: previewBody(result.Body, responsePreviewSize, string(result.Headers)),
 		},
-	})
+	}
+	if mods.Hold {
+		out.Held, out.Hint = true, m.heldSendHint()
+	}
+	return jsonResult(out)
 }
 
 // executeSendFlow applies header/body modifications, validates, sends, and stores
 // the result as a replay history flow. It returns the stored flow_id and the send
-// result, or a non-nil short-circuit result (validation/domain/send failure) when
-// the send does not complete. invokedBy attributes a sidecar-originated send; empty
-// for agent sends. This is the native raw-byte counterpart to buildMutations (the
-// sidecar path); a new mutation op supported here must also be emitted by buildMutations.
+// result (the head-time result for a held send, whose body keeps streaming in the
+// background), or a non-nil short-circuit result (validation/domain/send failure)
+// when the send does not complete. invokedBy attributes a sidecar-originated send;
+// empty for agent sends. This is the native raw-byte counterpart to buildMutations
+// (the sidecar path); a new mutation op supported here must also be emitted by
+// buildMutations.
 func (m *mcpServer) executeSendFlow(ctx context.Context, rawRequest []byte, httpProtocol string, mods sendModifications, sourceFlowID, invokedBy string) (string, *SendRequestResult, *mcp.CallToolResult, error) {
 	headers, reqBody := splitHeadersBody(rawRequest)
 	headers = applyHeaderModifications(headers, mods.RemoveHeaders, mods.SetHeaders)
@@ -492,47 +574,56 @@ func (m *mcpServer) executeSendFlow(ctx context.Context, rawRequest []byte, http
 		scheme = schemeHTTPS
 	}
 
-	result, err := m.service.httpBackend.SendRequest(ctx, "sectool-"+replayID, SendRequestInput{
-		RawRequest: rawRequest,
-		Target: types.Target{
-			Hostname:  host,
-			Port:      port,
-			UsesHTTPS: usesHTTPS,
-		},
+	input := SendRequestInput{
+		RawRequest:      rawRequest,
+		Target:          types.Target{Hostname: host, Port: port, UsesHTTPS: usesHTTPS},
 		FollowRedirects: mods.FollowRedirects,
 		Force:           mods.Force,
 		Protocol:        httpProtocol,
-	})
+	}
+	if mods.Hold {
+		return m.holdSend(ctx, replayID, input, rawRequest, scheme, sourceFlowID, invokedBy)
+	}
+
+	result, err := m.service.httpBackend.SendRequest(ctx, "sectool-"+replayID, input)
 	if err != nil {
 		return "", nil, errorResultFromErr("request failed: ", err), nil
 	}
 
 	respCode, _ := parseResponseStatus(result.Headers)
-
-	// Extract metadata from post-rule request (what was actually sent)
-	displayRequest := rawRequest
-	if result.ModifiedRequest != nil {
-		displayRequest = result.ModifiedRequest
-	}
-	method, replayHost, replayPath := extractRequestMeta(string(displayRequest))
 	log.Printf("send: %s %s://%s:%d status=%d size=%d duration=%v", replayID, scheme, host, port, respCode, len(result.Body), result.Duration)
 
 	// Store in replay history for proxy_poll visibility
 	// RawRequest = pre-rule (base for future replays), ModifiedRequest = post-rule (for display)
 	// native send measures elapsed time; anchor created/completed around it
 	now := time.Now()
-	m.service.replayHistoryStore.Store(&store.ReplayHistoryEntry{
+	m.service.replayHistoryStore.Store(newReplayEntry(replayID, rawRequest, input, result, scheme, sourceFlowID, invokedBy, now.Add(-result.Duration), now))
+
+	return replayID, result, nil, nil
+}
+
+// newReplayEntry builds the replay history record for a sent request from the
+// pre-rule rawRequest and the send result. completedAt is zero while a held
+// response is still open.
+func newReplayEntry(replayID string, rawRequest []byte, input SendRequestInput, result *SendRequestResult, scheme, sourceFlowID, invokedBy string, startedAt, completedAt time.Time) *store.ReplayHistoryEntry {
+	display := rawRequest
+	if result.ModifiedRequest != nil {
+		display = result.ModifiedRequest
+	}
+	method, host, path := extractRequestMeta(string(display))
+	respCode, _ := parseResponseStatus(result.Headers)
+	return &store.ReplayHistoryEntry{
 		ReplayHistoryMeta: store.ReplayHistoryMeta{
 			FlowID:       replayID,
 			Method:       method,
-			Host:         replayHost,
-			Path:         replayPath,
+			Host:         host,
+			Path:         path,
 			Scheme:       scheme,
-			Port:         port,
-			Protocol:     httpProtocol,
+			Port:         input.Target.Port,
+			Protocol:     input.Protocol,
 			RespStatus:   respCode,
-			CreatedAt:    now.Add(-result.Duration),
-			CompletedAt:  now,
+			CreatedAt:    startedAt,
+			CompletedAt:  completedAt,
 			SourceFlowID: sourceFlowID,
 			InvokedBy:    invokedBy,
 		},
@@ -542,9 +633,7 @@ func (m *mcpServer) executeSendFlow(ctx context.Context, rawRequest []byte, http
 			RespHeaders:     result.Headers,
 			RespBody:        result.Body,
 		},
-	})
-
-	return replayID, result, nil, nil
+	}
 }
 
 // getHeaderArg extracts a header array parameter from an MCP request.

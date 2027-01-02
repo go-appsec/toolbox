@@ -76,7 +76,9 @@ type Handler interface {
 	// --- Request / origination ---
 
 	// OnSidecarSend serves both replay of the adapter's own flows and origination
-	// (injection_target), returning the produced flow ids.
+	// (injection_target), returning the produced flow ids. With Hold set, return at
+	// the response head with a flow lacking completed_at and complete it via a
+	// PushFlow re-target when the stream ends.
 	OnSidecarSend(wire.SidecarSendParams) (wire.SidecarSendResult, error)
 
 	// OnInvokeTool handles a validated MCP tool call (Registration.MCPTools)
